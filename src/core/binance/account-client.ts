@@ -191,6 +191,7 @@ export class BinanceAccount implements ExchangeAccount {
       symbol,
       tradeId,
       exchangeOrderId,
+      exchangeClientId: rawClientId,
       qty,
       ts,
       side: row.side ?? row.S,

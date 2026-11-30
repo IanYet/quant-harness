@@ -196,14 +196,239 @@ function formatExposureDetail(ordersRaw: unknown, positionsRaw: unknown): { summ
       const side = sideLabel(o.side, o.positionSide);
       const qty = o.closePosition ? "全部平仓" : (numVal(o.qty) !== undefined ? fmtNum(numVal(o.qty)!) : "");
       const px = numVal(o.triggerPrice) ?? numVal(o.price);
-      detailLines.push(`• 挂单 ${sym} ${orderTypeLabel(o.type)} ${side} ${qty}${px ? " @ " + fmtNum(px) : ""}`.trim());
+      detailLines.push(`• 挂单 ${sym} ${orderTypeLabel(o.orderType ?? o.type)} ${side} ${qty}${px ? " @ " + fmtNum(px) : ""}`.trim());
     }
     if (openOrders.length > 6) detailLines.push(`• …另余 ${openOrders.length - 6} 笔挂单`);
   }
   return { summary, fields, detail: detailLines.length ? detailLines.join("\n") : undefined };
 }
 
-export function buildEventNotice(event: BusEvent): Notice | null {
+type FillAggregate = {
+  count: number;
+  totalQty: number;
+  totalNotional: number;
+  avgPrice: number;
+  totalRpnl: number;
+  feeText: string;
+  latestTs: number;
+  tradeIds: string[];
+};
+
+function aggregateFills(fills: BusEvent[]): FillAggregate {
+  const ordered = [...fills].sort((a, b) => (a.seq - b.seq) || (a.ts - b.ts));
+  let totalQty = 0;
+  let totalNotional = 0;
+  let totalRpnl = 0;
+  let latestTs = 0;
+  const feesByAsset = new Map<string, number>();
+  const tradeIds: string[] = [];
+
+  for (const event of ordered) {
+    const p = event.payload;
+    const qty = numVal(p.qty) ?? 0;
+    const price = numVal(p.price) ?? 0;
+    const rpnl = numVal(p.realizedPnl) ?? 0;
+    const fee = numVal(p.fee) ?? 0;
+    const feeAsset = strVal(p.feeAsset) ?? "USDT";
+    totalQty += qty;
+    if (qty > 0 && price > 0) totalNotional += qty * price;
+    totalRpnl += rpnl;
+    if (fee > 0) feesByAsset.set(feeAsset, (feesByAsset.get(feeAsset) ?? 0) + fee);
+    if (event.ts > latestTs) latestTs = event.ts;
+    const tid = strVal(p.tradeId);
+    if (tid) tradeIds.push(tid);
+  }
+
+  const avgPrice = totalQty > 0 && totalNotional > 0 ? totalNotional / totalQty : 0;
+  const feeText = [...feesByAsset.entries()]
+    .filter(([, amount]) => amount > 0)
+    .map(([asset, amount]) => `${fmtNum(amount, 4)} ${asset}`)
+    .join(" + ");
+
+  return {
+    count: ordered.length,
+    totalQty,
+    totalNotional,
+    avgPrice,
+    totalRpnl,
+    feeText,
+    latestTs,
+    tradeIds,
+  };
+}
+
+function buildSingleFillNotice(event: BusEvent): Notice {
+  const p = event.payload;
+  const isShadow = event.topic.startsWith("shadow.");
+  const mode = strVal(p.mode) ?? (isShadow ? "shadow" : "live");
+  const accountId = strVal(p.accountId);
+  const symbol = strVal(p.symbol);
+  const dedupKey = event.topic + ":" + [
+    p.accountId, p.runId, p.symbol, p.code, p.tradeId, p.algoId, p.status, p.enabled, p.scope, p.title,
+  ].join(":");
+
+  const qty = numVal(p.qty);
+  const price = numVal(p.price);
+  const fee = numVal(p.fee);
+  const feeAsset = strVal(p.feeAsset) ?? "USDT";
+  const rpnl = numVal(p.realizedPnl);
+  const action = sideLabel(p.side, p.positionSide);
+  const summaryParts = [action];
+  if (qty !== undefined) summaryParts.push(fmtNum(qty));
+  if (price !== undefined && price > 0) summaryParts.push(`@ ${fmtNum(price)}`);
+  const fields: NoticeField[] = [];
+  if (qty !== undefined && price !== undefined && price > 0) {
+    fields.push({ label: "成交额", value: `${fmtUsd(qty * price)} USDT` });
+  }
+  if (rpnl !== undefined && Math.abs(rpnl) >= 1e-8) {
+    fields.push({ label: "已实现盈亏", value: `${fmtSignedUsd(rpnl)} USDT` });
+  }
+  if (fee !== undefined && fee > 0) {
+    fields.push({ label: "手续费", value: `${fmtNum(fee, 4)} ${feeAsset}` });
+  }
+  fields.push({ label: "来源", value: sourceLabel(p.source, strVal(p.strategyId), strVal(p.runId)) });
+  if (strVal(p.tradeId)) fields.push({ label: "成交号", value: strVal(p.tradeId)! });
+  if (strVal(p.exchangeOrderId)) fields.push({ label: "订单号", value: strVal(p.exchangeOrderId)! });
+
+  const tone: NoticeTone = rpnl !== undefined && rpnl > 1e-8 ? "green" : "blue";
+  return makeNotice({
+    level: "info",
+    tone,
+    title: `${isShadow ? "模拟成交" : "成交通知"}${symbol ? " · " + symbol : ""}`,
+    subtitle: buildSubtitle(mode, accountId),
+    summary: summaryParts.join(" "),
+    fields,
+    ts: event.ts,
+    dedupKey,
+  });
+}
+
+export function buildOrderFillsNotice(fills: BusEvent[], orderEvent?: BusEvent): Notice | null {
+  if (!fills.length) return null;
+  if (fills.length === 1) return buildSingleFillNotice(fills[0]);
+
+  const agg = aggregateFills(fills);
+  const first = fills[0];
+  const p = first.payload;
+  const ord = orderEvent?.payload;
+  const isShadow = first.topic.startsWith("shadow.");
+  const mode = strVal(p.mode) ?? (isShadow ? "shadow" : "live");
+  const accountId = strVal(p.accountId);
+  const symbol = strVal(p.symbol);
+  const action = sideLabel(p.side ?? ord?.side, p.positionSide ?? ord?.positionSide);
+  const avgPrice = agg.avgPrice > 0 ? agg.avgPrice : (numVal(ord?.avgPrice) ?? 0);
+  const summaryParts = [action, fmtNum(agg.totalQty)];
+  if (avgPrice > 0) summaryParts.push(`@ ${fmtNum(avgPrice)}`);
+
+  const fields: NoticeField[] = [
+    { label: "成交数量", value: `${fmtNum(agg.totalQty)}（${agg.count} 笔）` },
+  ];
+  if (avgPrice > 0) fields.push({ label: "成交均价", value: fmtNum(avgPrice) });
+  if (agg.totalNotional > 0) fields.push({ label: "成交额", value: `${fmtUsd(agg.totalNotional)} USDT` });
+  if (Math.abs(agg.totalRpnl) >= 1e-8) {
+    fields.push({ label: "已实现盈亏", value: `${fmtSignedUsd(agg.totalRpnl)} USDT` });
+  }
+  if (agg.feeText) fields.push({ label: "手续费", value: agg.feeText });
+  fields.push({ label: "来源", value: sourceLabel(p.source, strVal(p.strategyId), strVal(p.runId)) });
+  const orderId = strVal(p.exchangeOrderId) ?? strVal(ord?.exchangeOrderId);
+  if (orderId) fields.push({ label: "订单号", value: orderId });
+
+  const dedupKey = `${first.topic}:${[accountId ?? "", strVal(p.runId) ?? "", symbol ?? "", "order", orderId ?? "", agg.tradeIds.join(",")].join(":")}`;
+  return makeNotice({
+    level: "info",
+    tone: agg.totalRpnl > 1e-8 ? "green" : "blue",
+    title: `${isShadow ? "模拟成交" : "成交通知"}${symbol ? " · " + symbol : ""}`,
+    subtitle: buildSubtitle(mode, accountId),
+    summary: summaryParts.join(" "),
+    fields,
+    ts: agg.latestTs || first.ts,
+    dedupKey,
+  });
+}
+
+export function buildAlgoCompletedNotice(algoEvent: BusEvent, fills: BusEvent[] = [], orderEvent?: BusEvent): Notice {
+  const p = algoEvent.payload;
+  const ord = orderEvent?.payload;
+  const firstFill = fills[0]?.payload;
+  const isShadow = algoEvent.topic.startsWith("shadow.");
+  const mode = strVal(p.mode) ?? (isShadow ? "shadow" : "live");
+  const accountId = strVal(p.accountId);
+  const symbol = strVal(p.symbol);
+  const typeCn = orderTypeLabel(p.orderType ?? p.type);
+  const action = sideLabel(p.side ?? firstFill?.side ?? ord?.side, p.positionSide ?? firstFill?.positionSide ?? ord?.positionSide);
+  const triggerPrice = numVal(p.triggerPrice);
+  const limitPrice = numVal(p.price);
+  const qty = numVal(p.qty);
+  const closePos = p.closePosition === true;
+  const source = p.source && p.source !== "external" ? p.source : (firstFill?.source ?? ord?.source ?? p.source);
+  const strategyId = strVal(p.strategyId) ?? strVal(firstFill?.strategyId) ?? strVal(ord?.strategyId);
+  const runId = strVal(p.runId) ?? strVal(firstFill?.runId) ?? strVal(ord?.runId);
+  const algoId = strVal(p.algoId);
+  const actualOrderId = strVal(p.actualOrderId) ?? strVal(ord?.exchangeOrderId) ?? strVal(firstFill?.exchangeOrderId);
+  const dedupKey = algoEvent.topic + ":" + [
+    p.accountId, p.runId, p.symbol, p.code, p.tradeId, p.algoId, "FINISHED", p.enabled, p.scope, p.title,
+  ].join(":");
+
+  const fields: NoticeField[] = [];
+  let summary: string;
+  let ts = algoEvent.ts;
+
+  if (fills.length > 0) {
+    const agg = aggregateFills(fills);
+    const avgPrice = agg.avgPrice > 0 ? agg.avgPrice : (numVal(ord?.avgPrice) ?? numVal(p.avgPrice) ?? 0);
+    const totalNotional = agg.totalNotional > 0 ? agg.totalNotional : (avgPrice > 0 ? agg.totalQty * avgPrice : 0);
+    summary = `${typeCn} · ${action} ${fmtNum(agg.totalQty)}${avgPrice > 0 ? " @ " + fmtNum(avgPrice) : ""}`;
+    fields.push({
+      label: "成交数量",
+      value: agg.count > 1 ? `${fmtNum(agg.totalQty)}（${agg.count} 笔）` : fmtNum(agg.totalQty),
+    });
+    if (avgPrice > 0) fields.push({ label: "成交均价", value: fmtNum(avgPrice) });
+    if (totalNotional > 0) fields.push({ label: "成交额", value: `${fmtUsd(totalNotional)} USDT` });
+    if (Math.abs(agg.totalRpnl) >= 1e-8) {
+      fields.push({ label: "已实现盈亏", value: `${fmtSignedUsd(agg.totalRpnl)} USDT` });
+    }
+    if (agg.feeText) fields.push({ label: "手续费", value: agg.feeText });
+    if (triggerPrice !== undefined && triggerPrice > 0) fields.push({ label: "触发价", value: fmtNum(triggerPrice) });
+    ts = Math.max(algoEvent.ts, agg.latestTs);
+  } else if (ord && (numVal(ord.filledQty) ?? 0) > 0) {
+    const filledQty = numVal(ord.filledQty)!;
+    const avgPrice = numVal(ord.avgPrice) ?? numVal(p.avgPrice) ?? 0;
+    summary = `${typeCn} · ${action} ${fmtNum(filledQty)}${avgPrice > 0 ? " @ " + fmtNum(avgPrice) : ""}`;
+    fields.push({ label: "成交数量", value: fmtNum(filledQty) });
+    if (avgPrice > 0) fields.push({ label: "成交均价", value: fmtNum(avgPrice) });
+    if (avgPrice > 0) fields.push({ label: "成交额", value: `${fmtUsd(filledQty * avgPrice)} USDT` });
+    if (triggerPrice !== undefined && triggerPrice > 0) fields.push({ label: "触发价", value: fmtNum(triggerPrice) });
+  } else {
+    const ordStatus = String(ord?.status ?? "").toUpperCase();
+    const statusText = ordStatus === "NEW" ? "已完成（挂单中）" : "已完成";
+    const summaryParts = [typeCn, action];
+    if (closePos) summaryParts.push("全部平仓");
+    else if (qty !== undefined && qty > 0) summaryParts.push(fmtNum(qty));
+    if (triggerPrice !== undefined && triggerPrice > 0) summaryParts.push(`触发价 ${fmtNum(triggerPrice)}`);
+    summary = summaryParts.join(" · ");
+    fields.push({ label: "状态", value: statusText });
+    fields.push({ label: "数量", value: closePos ? "全部平仓" : (qty !== undefined && qty > 0 ? fmtNum(qty) : "—") });
+    if (triggerPrice !== undefined && triggerPrice > 0) fields.push({ label: "触发价", value: fmtNum(triggerPrice) });
+    if (limitPrice !== undefined && limitPrice > 0) fields.push({ label: "委托价", value: fmtNum(limitPrice) });
+  }
+
+  fields.push({ label: "来源", value: sourceLabel(source, strategyId, runId) });
+  if (algoId) fields.push({ label: "条件单号", value: algoId });
+  if (actualOrderId) fields.push({ label: "订单号", value: actualOrderId });
+
+  return makeNotice({
+    level: "info",
+    tone: "green",
+    title: `${isShadow ? "模拟条件单" : "条件单"}已完成${symbol ? " · " + symbol : ""}`,
+    subtitle: buildSubtitle(mode, accountId),
+    summary,
+    fields,
+    ts,
+    dedupKey,
+  });
+}
+
+export function buildEventNotice(event: BusEvent, now = Date.now()): Notice | null {
   const p = event.payload;
   if (event.topic === "sys.notify") {
     if (p._enqueued === true) return null;
@@ -236,8 +461,8 @@ export function buildEventNotice(event: BusEvent): Notice | null {
     event.topic === "sys.run_lifecycle";
   if (!interesting) return null;
   if (p.historical === true) return null;
-  if ((event.topic.endsWith(".fill") || event.topic.endsWith(".algo_order")) && Date.now() - event.ts > 5 * 60_000) return null;
-  if (event.topic.endsWith(".algo_order") && !["TRIGGERING", "TRIGGERED", "FINISHED", "REJECTED"].includes(String(p.status))) return null;
+  if ((event.topic.endsWith(".fill") || event.topic.endsWith(".algo_order")) && now - event.ts > 5 * 60_000) return null;
+  if (event.topic.endsWith(".algo_order") && !["TRIGGERING", "FINISHED", "REJECTED"].includes(String(p.status))) return null;
   if (event.topic === "sys.run_lifecycle" && !["completed", "failed", "interrupted"].includes(String(p.status))) return null;
   if (event.topic === "sys.run_lifecycle" && p.status === "completed" && !p.notifyOnComplete) return null;
 
@@ -252,47 +477,15 @@ export function buildEventNotice(event: BusEvent): Notice | null {
 
   // 1. 成交回报
   if (event.topic === "trade.fill" || event.topic === "shadow.fill") {
-    const qty = numVal(p.qty);
-    const price = numVal(p.price);
-    const fee = numVal(p.fee);
-    const feeAsset = strVal(p.feeAsset) ?? "USDT";
-    const rpnl = numVal(p.realizedPnl);
-    const action = sideLabel(p.side, p.positionSide);
-    const summaryParts = [action];
-    if (qty !== undefined) summaryParts.push(fmtNum(qty));
-    if (price !== undefined && price > 0) summaryParts.push(`@ ${fmtNum(price)}`);
-    const fields: NoticeField[] = [];
-    if (qty !== undefined && price !== undefined && price > 0) {
-      fields.push({ label: "成交额", value: `${fmtUsd(qty * price)} USDT` });
-    }
-    if (rpnl !== undefined && rpnl !== 0) {
-      fields.push({ label: "已实现盈亏", value: `${fmtSignedUsd(rpnl)} USDT` });
-    }
-    if (fee !== undefined && fee > 0) {
-      fields.push({ label: "手续费", value: `${fmtNum(fee, 4)} ${feeAsset}` });
-    }
-    fields.push({ label: "来源", value: sourceLabel(p.source, strVal(p.strategyId), strVal(p.runId)) });
-    if (strVal(p.tradeId)) fields.push({ label: "成交号", value: strVal(p.tradeId)! });
-    if (strVal(p.exchangeOrderId)) fields.push({ label: "订单号", value: strVal(p.exchangeOrderId)! });
-
-    const tone: NoticeTone = rpnl !== undefined && rpnl > 0 ? "green" : "blue";
-    return makeNotice({
-      level: "info",
-      tone,
-      title: `${isShadow ? "模拟成交" : "成交通知"}${symbol ? " · " + symbol : ""}`,
-      subtitle: buildSubtitle(mode, accountId),
-      summary: summaryParts.join(" "),
-      fields,
-      ts: event.ts,
-      dedupKey,
-    });
+    return buildSingleFillNotice(event);
   }
 
-  // 2. 条件单 / Algo 单关键状态
+  // 2. 条件单 / Algo 单关键状态（压缩为：触发中 / 已完成 / 已拒绝，过滤中间态 TRIGGERED）
   if (event.topic === "trade.algo_order" || event.topic === "shadow.algo_order") {
     const status = String(p.status ?? "").toUpperCase();
+    if (status === "FINISHED") return buildAlgoCompletedNotice(event);
     const statusCn = algoStatusLabel(status);
-    const typeCn = orderTypeLabel(p.type);
+    const typeCn = orderTypeLabel(p.orderType ?? p.type);
     const action = sideLabel(p.side, p.positionSide);
     const triggerPrice = numVal(p.triggerPrice);
     const price = numVal(p.price);
@@ -300,12 +493,12 @@ export function buildEventNotice(event: BusEvent): Notice | null {
     const closePos = p.closePosition === true;
     const summaryParts = [typeCn, action];
     if (closePos) summaryParts.push("全部平仓");
-    else if (qty !== undefined) summaryParts.push(fmtNum(qty));
+    else if (qty !== undefined && qty > 0) summaryParts.push(fmtNum(qty));
     if (triggerPrice !== undefined && triggerPrice > 0) summaryParts.push(`触发价 ${fmtNum(triggerPrice)}`);
 
     const fields: NoticeField[] = [
       { label: "状态", value: statusCn },
-      { label: "数量", value: closePos ? "全部平仓" : (qty !== undefined ? fmtNum(qty) : "—") },
+      { label: "数量", value: closePos ? "全部平仓" : (qty !== undefined && qty > 0 ? fmtNum(qty) : "—") },
     ];
     if (triggerPrice !== undefined && triggerPrice > 0) fields.push({ label: "触发价", value: fmtNum(triggerPrice) });
     if (price !== undefined && price > 0) fields.push({ label: "委托价", value: fmtNum(price) });
@@ -314,7 +507,7 @@ export function buildEventNotice(event: BusEvent): Notice | null {
 
     return makeNotice({
       level: status === "REJECTED" ? "warn" : "info",
-      tone: status === "FINISHED" ? "green" : status === "REJECTED" ? "orange" : "blue",
+      tone: status === "REJECTED" ? "orange" : "blue",
       title: `${isShadow ? "模拟条件单" : "条件单"}${statusCn}${symbol ? " · " + symbol : ""}`,
       subtitle: buildSubtitle(mode, accountId),
       summary: summaryParts.join(" · "),
@@ -446,7 +639,7 @@ export function buildEventNotice(event: BusEvent): Notice | null {
 
     if (cmd === "submit" && order) {
       const act = manualActionLabel(order.action) || sideLabel(order.side, order.positionSide);
-      const typeCn = orderTypeLabel(order.type);
+      const typeCn = orderTypeLabel(order.type ?? order.orderType);
       const qty = order.closePosition ? "全部平仓" : (numVal(order.qty) !== undefined ? fmtNum(numVal(order.qty)!) : "");
       const px = numVal(order.triggerPrice) ?? numVal(order.price);
       summary = `${act} ${typeCn} ${qty}${px ? " @ " + fmtNum(px) : ""}`.trim();
@@ -617,11 +810,66 @@ export type SenderHooks = {
   feishu?: (notice: Notice) => Promise<unknown>;
 };
 
+const ALGO_FILL_WAIT_MS = 1500;
+const FILL_HOLD_MS = 500;
+const TRIGGERING_FILL_HOLD_MS = 1500;
+const TRIGGERING_TTL_MS = 15_000;
+const RECENT_ORDER_TTL_MS = 60_000;
+const REPORTED_TRADE_TTL_MS = 5 * 60_000;
+const TERMINAL_ORDER_STATUSES = new Set(["FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"]);
+
+type PendingAlgo = {
+  key: string;
+  scopeKey: string;
+  mode: string;
+  accountId: string;
+  symbol: string;
+  algoId: string;
+  clientAlgoId?: string;
+  actualOrderId?: string;
+  triggeringSent: boolean;
+  finishedEvent?: BusEvent;
+  orderEvent?: BusEvent;
+  fills: Map<string, BusEvent>;
+  createdAt: number;
+  flushAt?: number;
+  expiresAt: number;
+};
+
+type PendingOrder = {
+  key: string;
+  scopeKey: string;
+  mode: string;
+  accountId: string;
+  symbol: string;
+  exchangeOrderId: string;
+  orderEvent?: BusEvent;
+  fills: Map<string, BusEvent>;
+  firstSeenAt: number;
+  flushAt: number;
+};
+
+function eventScopeParts(event: BusEvent) {
+  const p = event.payload;
+  const isShadow = event.topic.startsWith("shadow.");
+  const mode = strVal(p.mode) ?? (isShadow ? "shadow" : "live");
+  const accountId = strVal(p.accountId) ?? "";
+  const symbol = strVal(p.symbol) ?? "";
+  return { mode, accountId, symbol, scopeKey: `${mode}:${accountId}:${symbol}` };
+}
+
 export class CoreNotifier {
   private feishu?: FeishuSender;
   private im: ImSettings;
   private channels: ImChannel[];
   private readonly customSenders?: SenderHooks;
+  private readonly pendingAlgos = new Map<string, PendingAlgo>();
+  private readonly orderToAlgo = new Map<string, string>();
+  private readonly clientAlgoToAlgo = new Map<string, string>();
+  private readonly pendingOrders = new Map<string, PendingOrder>();
+  private readonly recentOrders = new Map<string, { event: BusEvent; at: number }>();
+  private readonly reportedTrades = new Map<string, number>();
+  private readonly reportedAlgos = new Map<string, number>();
 
   constructor(private readonly db: Database, im: ImSettings, customSenders?: SenderHooks) {
     this.im = im;
@@ -675,9 +923,287 @@ export class CoreNotifier {
     return { queued: true, channels };
   }
 
-  observe(event: BusEvent) {
-    const note = buildEventNotice(event);
-    if (note) this.enqueue(note);
+  private hasActiveTriggeringAlgo(scopeKey: string, now: number): boolean {
+    for (const algo of this.pendingAlgos.values()) {
+      if (algo.scopeKey === scopeKey && !algo.finishedEvent && now < algo.expiresAt) return true;
+    }
+    return false;
+  }
+
+  private bindAlgoOrder(algo: PendingAlgo, orderId: string) {
+    algo.actualOrderId = orderId;
+    const orderKey = `${algo.scopeKey}:${orderId}`;
+    this.orderToAlgo.set(orderKey, algo.key);
+    const cached = this.recentOrders.get(orderKey);
+    if (cached && (!algo.orderEvent || cached.event.seq >= algo.orderEvent.seq)) {
+      algo.orderEvent = cached.event;
+    }
+    const pending = this.pendingOrders.get(orderKey);
+    if (pending) {
+      if (pending.orderEvent && (!algo.orderEvent || pending.orderEvent.seq >= algo.orderEvent.seq)) {
+        algo.orderEvent = pending.orderEvent;
+      }
+      for (const [tradeId, fill] of pending.fills) algo.fills.set(tradeId, fill);
+      this.pendingOrders.delete(orderKey);
+    }
+  }
+
+  private findPendingAlgo(scopeKey: string, orderId?: string, clientId?: string): PendingAlgo | undefined {
+    const algoKey = (orderId ? this.orderToAlgo.get(`${scopeKey}:${orderId}`) : undefined)
+      ?? (clientId ? this.clientAlgoToAlgo.get(`${scopeKey}:${clientId}`) : undefined);
+    return algoKey ? this.pendingAlgos.get(algoKey) : undefined;
+  }
+
+  private isAlgoReadyToFlush(algo: PendingAlgo): boolean {
+    if (!algo.finishedEvent) return false;
+    if (!algo.actualOrderId) return true;
+    if (!algo.orderEvent) return false;
+    const ordStatus = String(algo.orderEvent.payload.status ?? "").toUpperCase();
+    if (!TERMINAL_ORDER_STATUSES.has(ordStatus)) return false;
+    const expectedQty = numVal(algo.orderEvent.payload.filledQty) ?? 0;
+    if (expectedQty <= 0) return true;
+    let fillQty = 0;
+    for (const fill of algo.fills.values()) fillQty += numVal(fill.payload.qty) ?? 0;
+    return fillQty >= expectedQty - 1e-8;
+  }
+
+  private cleanupAlgo(algo: PendingAlgo) {
+    this.pendingAlgos.delete(algo.key);
+    if (algo.actualOrderId) {
+      const orderKey = `${algo.scopeKey}:${algo.actualOrderId}`;
+      if (this.orderToAlgo.get(orderKey) === algo.key) this.orderToAlgo.delete(orderKey);
+    }
+    if (algo.clientAlgoId) {
+      const clientKey = `${algo.scopeKey}:${algo.clientAlgoId}`;
+      if (this.clientAlgoToAlgo.get(clientKey) === algo.key) this.clientAlgoToAlgo.delete(clientKey);
+    }
+  }
+
+  private markTradesReported(scopeKey: string, fills: Iterable<BusEvent>, now: number) {
+    const expires = now + REPORTED_TRADE_TTL_MS;
+    for (const fill of fills) {
+      const tradeId = strVal(fill.payload.tradeId);
+      if (tradeId) this.reportedTrades.set(`${scopeKey}:${tradeId}`, expires);
+    }
+  }
+
+  private flushAlgo(algo: PendingAlgo, now: number) {
+    const fills = [...algo.fills.values()];
+    if (algo.finishedEvent) {
+      const notice = buildAlgoCompletedNotice(algo.finishedEvent, fills, algo.orderEvent);
+      this.enqueue(notice, now);
+      this.markTradesReported(algo.scopeKey, fills, now);
+      this.reportedAlgos.set(algo.key, now + REPORTED_TRADE_TTL_MS);
+    } else if (fills.length > 0) {
+      const notice = buildOrderFillsNotice(fills, algo.orderEvent);
+      if (notice) {
+        this.enqueue(notice, now);
+        this.markTradesReported(algo.scopeKey, fills, now);
+      }
+    }
+    this.cleanupAlgo(algo);
+  }
+
+  private flushOrder(pending: PendingOrder, now: number) {
+    this.pendingOrders.delete(pending.key);
+    const fresh: BusEvent[] = [];
+    for (const [tradeId, fill] of pending.fills) {
+      const reportedUntil = this.reportedTrades.get(`${pending.scopeKey}:${tradeId}`);
+      if (reportedUntil !== undefined && reportedUntil > now) continue;
+      fresh.push(fill);
+    }
+    if (!fresh.length) return;
+    const notice = buildOrderFillsNotice(fresh, pending.orderEvent);
+    if (notice) {
+      this.enqueue(notice, now);
+      this.markTradesReported(pending.scopeKey, fresh, now);
+    }
+  }
+
+  flushPending(now = Date.now(), forceAll = false) {
+    const enqueueNow = forceAll ? Date.now() : now;
+    for (const algo of [...this.pendingAlgos.values()]) {
+      if (algo.finishedEvent && (forceAll || now >= (algo.flushAt ?? 0) || this.isAlgoReadyToFlush(algo))) {
+        this.flushAlgo(algo, enqueueNow);
+      } else if (!algo.finishedEvent && (forceAll || now >= algo.expiresAt)) {
+        this.flushAlgo(algo, enqueueNow);
+      }
+    }
+    for (const pending of [...this.pendingOrders.values()]) {
+      if (forceAll || now >= pending.flushAt) {
+        this.flushOrder(pending, enqueueNow);
+      }
+    }
+    if (!forceAll) {
+      for (const [key, entry] of this.recentOrders) {
+        if (now - entry.at > RECENT_ORDER_TTL_MS) this.recentOrders.delete(key);
+      }
+      for (const [key, expires] of this.reportedTrades) {
+        if (now >= expires) this.reportedTrades.delete(key);
+      }
+      for (const [key, expires] of this.reportedAlgos) {
+        if (now >= expires) this.reportedAlgos.delete(key);
+      }
+    }
+  }
+
+  observe(event: BusEvent, now = Date.now()) {
+    const p = event.payload;
+    if (event.topic === "trade.order" || event.topic === "shadow.order") {
+      if (p.historical === true || now - event.ts > 5 * 60_000) return;
+      const { scopeKey } = eventScopeParts(event);
+      const orderId = strVal(p.exchangeOrderId);
+      if (!orderId) return;
+      const orderKey = `${scopeKey}:${orderId}`;
+      this.recentOrders.set(orderKey, { event, at: now });
+      const clientId = strVal(p.exchangeClientId);
+      const algo = this.findPendingAlgo(scopeKey, orderId, clientId);
+      if (algo) {
+        this.bindAlgoOrder(algo, orderId);
+        algo.orderEvent = event;
+        if (this.isAlgoReadyToFlush(algo)) this.flushAlgo(algo, now);
+        return;
+      }
+      const pending = this.pendingOrders.get(orderKey);
+      if (pending) pending.orderEvent = event;
+      return;
+    }
+
+    if (event.topic === "trade.algo_order" || event.topic === "shadow.algo_order") {
+      if (p.historical === true || now - event.ts > 5 * 60_000) return;
+      const status = String(p.status ?? "").toUpperCase();
+      const algoId = strVal(p.algoId);
+      if (!algoId) {
+        const note = buildEventNotice(event, now);
+        if (note) this.enqueue(note, now);
+        return;
+      }
+      const { mode, accountId, symbol, scopeKey } = eventScopeParts(event);
+      const algoKey = `${scopeKey}:${algoId}`;
+      const actualOrderId = strVal(p.actualOrderId);
+      const clientAlgoId = strVal(p.clientAlgoId) ?? strVal(p.exchangeClientId);
+
+      if (status === "REJECTED") {
+        const existing = this.pendingAlgos.get(algoKey);
+        if (existing) this.flushAlgo(existing, now);
+        const note = buildEventNotice(event, now);
+        if (note) this.enqueue(note, now);
+        return;
+      }
+      if (status === "CANCELED" || status === "EXPIRED" || status === "EXPIRED_IN_MATCH") {
+        const existing = this.pendingAlgos.get(algoKey);
+        if (existing) this.flushAlgo(existing, now);
+        return;
+      }
+      if (status !== "TRIGGERING" && status !== "TRIGGERED" && status !== "FINISHED") return;
+      const reportedAlgoUntil = this.reportedAlgos.get(algoKey);
+      if (reportedAlgoUntil !== undefined && reportedAlgoUntil > now) return;
+
+      let algo = this.pendingAlgos.get(algoKey);
+      if (!algo) {
+        algo = {
+          key: algoKey,
+          scopeKey,
+          mode,
+          accountId,
+          symbol,
+          algoId,
+          clientAlgoId,
+          actualOrderId,
+          triggeringSent: false,
+          fills: new Map(),
+          createdAt: now,
+          expiresAt: now + TRIGGERING_TTL_MS,
+        };
+        this.pendingAlgos.set(algoKey, algo);
+      }
+      if (clientAlgoId) {
+        algo.clientAlgoId = clientAlgoId;
+        this.clientAlgoToAlgo.set(`${scopeKey}:${clientAlgoId}`, algo.key);
+      }
+      if (actualOrderId) this.bindAlgoOrder(algo, actualOrderId);
+
+      if (status === "TRIGGERING") {
+        // Extend any very recent same-symbol buffered order fills in case ORDER_TRADE_UPDATE arrived slightly before TRIGGERING.
+        for (const pending of this.pendingOrders.values()) {
+          if (pending.scopeKey === scopeKey) {
+            pending.flushAt = Math.max(pending.flushAt, now + TRIGGERING_FILL_HOLD_MS);
+          }
+        }
+        if (!algo.triggeringSent) {
+          algo.triggeringSent = true;
+          const note = buildEventNotice(event, now);
+          if (note) this.enqueue(note, now);
+        }
+        return;
+      }
+
+      if (status === "TRIGGERED") {
+        // Intermediate exchange status: suppress standalone notification and keep binding actualOrderId.
+        return;
+      }
+
+      // status === "FINISHED"
+      algo.finishedEvent = event;
+      if (this.isAlgoReadyToFlush(algo)) {
+        this.flushAlgo(algo, now);
+      } else {
+        algo.flushAt = now + ALGO_FILL_WAIT_MS;
+      }
+      return;
+    }
+
+    if (event.topic === "trade.fill" || event.topic === "shadow.fill") {
+      if (p.historical === true || now - event.ts > 5 * 60_000) return;
+      const { mode, accountId, symbol, scopeKey } = eventScopeParts(event);
+      const tradeId = strVal(p.tradeId);
+      if (tradeId) {
+        const reportedUntil = this.reportedTrades.get(`${scopeKey}:${tradeId}`);
+        if (reportedUntil !== undefined && reportedUntil > now) return;
+      }
+      const orderId = strVal(p.exchangeOrderId);
+      if (!orderId) {
+        const note = buildEventNotice(event, now);
+        if (note) this.enqueue(note, now);
+        return;
+      }
+
+      const clientId = strVal(p.exchangeClientId);
+      const algo = this.findPendingAlgo(scopeKey, orderId, clientId);
+      if (algo) {
+        this.bindAlgoOrder(algo, orderId);
+        algo.fills.set(tradeId ?? `seq:${event.seq}`, event);
+        if (this.isAlgoReadyToFlush(algo)) this.flushAlgo(algo, now);
+        return;
+      }
+
+      const orderKey = `${scopeKey}:${orderId}`;
+      let pending = this.pendingOrders.get(orderKey);
+      const holdMs = this.hasActiveTriggeringAlgo(scopeKey, now) ? TRIGGERING_FILL_HOLD_MS : FILL_HOLD_MS;
+      if (!pending) {
+        pending = {
+          key: orderKey,
+          scopeKey,
+          mode,
+          accountId,
+          symbol,
+          exchangeOrderId: orderId,
+          orderEvent: this.recentOrders.get(orderKey)?.event,
+          fills: new Map(),
+          firstSeenAt: now,
+          flushAt: now + holdMs,
+        };
+        this.pendingOrders.set(orderKey, pending);
+      } else {
+        if (!pending.orderEvent) pending.orderEvent = this.recentOrders.get(orderKey)?.event;
+        pending.flushAt = Math.min(pending.firstSeenAt + TRIGGERING_FILL_HOLD_MS, Math.max(pending.flushAt, now + holdMs));
+      }
+      pending.fills.set(tradeId ?? `seq:${event.seq}`, event);
+      return;
+    }
+
+    const note = buildEventNotice(event, now);
+    if (note) this.enqueue(note, now);
   }
 
   nextDue(channel: ImChannel, now = Date.now()): OutboxRow | null {
@@ -688,6 +1214,7 @@ export class CoreNotifier {
   }
 
   async dispatchOne(channel: ImChannel, now = Date.now()): Promise<boolean> {
+    this.flushPending(now);
     const row = this.nextDue(channel, now);
     if (!row) return false;
     const note = { ...(JSON.parse(row.note_json) as Notice), count: row.count };
@@ -718,6 +1245,7 @@ export class CoreNotifier {
       }
     };
     await Promise.all((["telegram", "feishu"] as const).map(loop));
+    this.flushPending(Date.now(), true);
   }
 
   health() {

@@ -94,10 +94,25 @@ test("WAL recovery, runs/plan archiving, and accurate run_id/strategy_id PnL fun
     ];
 
     writeLedger(storage.ledger, events, 7);
-    writeTimeseries(storage.timeseries, events, 7);
+    writeTimeseries(storage.timeseries, events, 7, [], new Set(["BTCUSDT"]));
 
     // Mainnet history ignores testnet kline.
     expect(readKlines(storage, "BTCUSDT", "1m", t0, t0 + 59_999).map(r => r.c)).toEqual([102]);
+
+    // Timeseries ingestor ignores symbols outside configured allowedSymbols!
+    writeTimeseries(storage.timeseries, [{
+      seq: 8, ts: t0, topic: "market.kline", source: "binance.mainnet",
+      payload: { symbol: "ETHUSDT", interval: "1m", openTime: t0, closeTime: t0 + 59_999, o: 2000, h: 2010, l: 1990, c: 2005, v: 5, quoteVolume: 10000, closed: true },
+    }, {
+      seq: 9, ts: t0, topic: "market.metrics", source: "binance.mainnet",
+      payload: { symbol: "ETHUSDT", ts: t0, markPrice: 2005, indexPrice: 2005, fundingRate: 0.0001, nextFundingTime: t0 + 3600_000, bid: 2004, ask: 2006 },
+    }, {
+      seq: 10, ts: t0, topic: "market.liquidation", source: "binance.mainnet",
+      payload: { symbol: "ETHUSDT", side: "BUY", orderType: "LIMIT", price: 2005, avgPrice: 2005, qty: 1, filledQty: 1, tradeTime: t0 },
+    }], 10, [], new Set(["BTCUSDT"]));
+    expect(readKlines(storage, "ETHUSDT", "1m", t0, t0 + 59_999)).toEqual([]);
+    expect(storage.timeseries.query("SELECT COUNT(*) AS n FROM market_metrics WHERE symbol='ETHUSDT'").get()).toEqual({ n: 0 });
+    expect(storage.timeseries.query("SELECT COUNT(*) AS n FROM liquidations WHERE symbol='ETHUSDT'").get()).toEqual({ n: 0 });
 
     // Strategy PnL includes realizedPnl (100) - fee (10) + funding (-4.5) = 85.5!
     const stratPnl = pnl(storage, new URL(`http://local/?target=grid@v1&mode=live&start=${t0 - 1000}`));

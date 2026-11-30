@@ -62,9 +62,11 @@ export class PublicMarket implements Markets {
     const risks = (accounts: HarnessConfig["liveAccounts"]) => Object.values(accounts).flatMap(account => account.allowedSymbols);
     const live = [...new Set(risks(settings.liveAccounts))];
     const demo = [...new Set(risks(settings.shadowAccounts))];
-    const demoObserved = demo.length ? [...new Set([...demo, ...settings.symbols])] : [];
-    const size = 1 + settings.symbols.length * 3 + live.filter(symbol => !settings.symbols.includes(symbol)).length;
-    if (size > 1024 || demoObserved.length * 3 + 1 > 1024) bad("Binance base market stream limit exceeded");
+    // Only observe configured primary symbols; extra allowedSymbols (if any) only receive lightweight markPrice@1s for risk checks.
+    const demoObserved = demo.length && settings.shadowMarketSource === "testnet" ? [...settings.symbols] : [];
+    const mainnetSize = 1 + settings.symbols.length * 3 + live.filter(symbol => !settings.symbols.includes(symbol)).length;
+    const testnetSize = 1 + demoObserved.length * 3 + demo.filter(symbol => !demoObserved.includes(symbol)).length;
+    if (mainnetSize > 1024 || testnetSize > 1024) bad("Binance base market stream limit exceeded");
     this.set("mainnet", settings.symbols, live);
     this.set("testnet", demoObserved, demo);
   }

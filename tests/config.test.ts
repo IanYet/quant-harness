@@ -265,6 +265,20 @@ test("T3 model selection helpers, config profiles validation, and CLI t3 trigger
     ].join("\n")], { cwd: dir, env: { QUANT_CONFIG_PATH: "./bad.json" } });
     expect(badRun.exitCode).not.toBe(0);
     expect(badRun.stderr.toString()).toContain("unknown profile");
+
+    // When symbols is omitted or empty, config derives primary symbols from defaultSymbol + live accounts only (not shadow).
+    await writeFile(join(dir, "derived.json"), JSON.stringify({
+      defaultSymbol: "SOLUSDT",
+      symbols: [],
+      accounts: { main: { allowedSymbols: ["SOLUSDT"] } },
+      shadow: { accounts: { demo: { allowedSymbols: ["SOLUSDT", "BTCUSDT", "ETHUSDT"] } } },
+    }));
+    const derivedRun = Bun.spawnSync([process.execPath, "--no-env-file", "-e", [
+      "import { config } from " + JSON.stringify(configModule),
+      "console.log(JSON.stringify(config().symbols));",
+    ].join("\n")], { cwd: dir, env: { QUANT_CONFIG_PATH: "./derived.json" } });
+    expect(derivedRun.exitCode).toBe(0);
+    expect(JSON.parse(derivedRun.stdout.toString())).toEqual(["SOLUSDT"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

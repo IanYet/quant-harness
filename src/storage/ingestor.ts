@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { BusEvent, BusFrame, ControlFrame } from "../shared/events";
 import { CONSUMER_TOPICS } from "../shared/events";
 import type { ServiceAuth } from "../shared/auth";
-import { socketPath } from "../shared/config";
+import { config, socketPath } from "../shared/config";
 import { call, readNdjson, unixFetch, withQuery } from "../shared/uds";
 import type { Storage } from "./db";
 
@@ -140,13 +140,14 @@ function ledgerEvent(db: Database, { topic, seq, ts, payload }: BusEvent) {
   }
 }
 
-function seriesEvent(db: Database, { topic, seq, ts, source, payload }: BusEvent) {
+function seriesEvent(db: Database, { topic, seq, ts, source, payload }: BusEvent, allowedSymbols?: ReadonlySet<string>) {
   const p = payload as Row;
   if (source !== "binance.mainnet") return;
   if (topic === "sys.market_gap") {
     insert(db, "market_gaps", { through_seq: seq, start_ts: p.startTs, end_ts: p.endTs });
     return;
   }
+  if (allowedSymbols && typeof p.symbol === "string" && !allowedSymbols.has(p.symbol)) return;
   switch (topic) {
     case "market.kline":
       if (payload.closed === true) {
@@ -187,10 +188,16 @@ export function writeLedger(db: Database, events: BusEvent[], throughSeq: number
   }).immediate();
 }
 
-export function writeTimeseries(db: Database, events: BusEvent[], throughSeq: number, gaps: Gap[] = []) {
+export function writeTimeseries(
+  db: Database,
+  events: BusEvent[],
+  throughSeq: number,
+  gaps: Gap[] = [],
+  allowedSymbols?: ReadonlySet<string>,
+) {
   db.transaction(() => {
     const cursor = db.query<{ last_seq: number; updated_at: number }, []>("SELECT last_seq,updated_at FROM sync_cursor").get()!;
-    for (const event of events) if (event.seq > cursor.last_seq && event.seq <= throughSeq) seriesEvent(db, event);
+    for (const event of events) if (event.seq > cursor.last_seq && event.seq <= throughSeq) seriesEvent(db, event, allowedSymbols);
     for (const gap of gaps) {
       if (gap.toSeq <= cursor.last_seq || !gap.topics.some(topic => topic.startsWith("market."))) continue;
       const end = gap.toTs ?? Date.now();
@@ -201,9 +208,21 @@ export function writeTimeseries(db: Database, events: BusEvent[], throughSeq: nu
   }).immediate();
 }
 
-export async function ingest(dir: string, storage: Storage, auth: ServiceAuth, signal: AbortSignal) {
+export async function ingest(dir: string, storage: Storage, auth: ServiceAuth, signal: AbortSignal, initialSymbols?: string[]) {
   const socket = socketPath(dir, "admin");
   const token = auth.token("storage");
+  let cachedSymbols = initialSymbols ? new Set(initialSymbols) : undefined;
+  let symbolsCheckedAt = 0;
+
+  const currentSymbols = (): ReadonlySet<string> | undefined => {
+    const now = Date.now();
+    if (now - symbolsCheckedAt >= 5_000) {
+      symbolsCheckedAt = now;
+      try { cachedSymbols = new Set(config().symbols); } catch {}
+    }
+    return cachedSymbols;
+  };
+
   while (!signal.aborted) {
     try {
       const res = await unixFetch(socket, withQuery("/v1/stream", {
@@ -220,7 +239,7 @@ export async function ingest(dir: string, storage: Storage, auth: ServiceAuth, s
 
       function flush() {
         writeLedger(storage.ledger, events, through);
-        writeTimeseries(storage.timeseries, events, through, gaps);
+        writeTimeseries(storage.timeseries, events, through, gaps, currentSymbols());
         events = [];
         gaps = [];
         lastFlush = Date.now();

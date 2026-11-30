@@ -102,7 +102,10 @@ export function config() {
   const dataDir = dataDirOverride() ?? runtimeDataDirectory(file, raw.dataDir == null ? undefined : str(raw.dataDir, "dataDir"));
   const secretsDir = dirname(file);
   const defaultSymbol = str(raw.defaultSymbol ?? "BTCUSDT", "defaultSymbol", SYMBOL);
-  const symbols = stringList(raw.symbols ?? [defaultSymbol], "symbols", SYMBOL);
+  const liveAccounts = accounts(raw.accounts);
+  const rawSymbols = Array.isArray(raw.symbols) && raw.symbols.length === 0 ? undefined : raw.symbols;
+  const derivedSymbols = [...new Set([defaultSymbol, ...Object.values(liveAccounts).flatMap(account => account.allowedSymbols)])];
+  const symbols = stringList(rawSymbols ?? derivedSymbols, "symbols", SYMBOL);
   if (!symbols.includes(defaultSymbol)) bad("symbols must contain defaultSymbol");
 
   const binance: BinanceConfig = {
@@ -124,7 +127,6 @@ export function config() {
     }
   }
 
-  const liveAccounts = accounts(raw.accounts);
   const shadowRisk = risk(shadow.risk);
   const shadowAccounts = accounts(shadow.accounts, shadowRisk);
   const shadowMarketSource = oneOf(shadow.marketSource ?? "testnet", "shadow.marketSource", ["testnet", "mainnet"]);

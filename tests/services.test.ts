@@ -360,3 +360,227 @@ test("buildEventNotice localizes events into structured Chinese notices and form
   });
   expect(skipped).toBeNull();
 });
+
+test("CoreNotifier compresses conditional order lifecycle + split fills into 2 notices (triggering + completed summary)", async () => {
+  const db = openDb(":memory:", schema);
+  try {
+    const delivered: Notice[] = [];
+    const notifier = new CoreNotifier(db, { telegram: undefined, feishu: undefined }, {
+      feishu: async note => { delivered.push(note); },
+    });
+
+    const t0 = Date.now();
+    // Case A: Exact exchange arrival order — TRIGGERING -> split ORDER_TRADE_UPDATE + fills -> TRIGGERED -> FINISHED
+    notifier.observe({
+      seq: 1, ts: t0, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "TAKE_PROFIT_MARKET", side: "SELL", positionSide: "BOTH",
+        closePosition: true, triggerPrice: 120.5, status: "TRIGGERING",
+        source: "external", algoId: "fixture-algo-1", clientAlgoId: "fixture-calgo-1",
+      },
+    }, t0);
+    notifier.observe({
+      seq: 2, ts: t0 + 1, topic: "trade.order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "STANDARD",
+        orderType: "MARKET", side: "SELL", positionSide: "BOTH", status: "PARTIALLY_FILLED",
+        qty: 30, filledQty: 10, avgPrice: 120.4, exchangeOrderId: "fixture-order-1", source: "external",
+      },
+    }, t0 + 1);
+    notifier.observe({
+      seq: 3, ts: t0 + 1, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-1",
+        exchangeOrderId: "fixture-order-1", side: "SELL", positionSide: "BOTH",
+        qty: 10, price: 120.4, fee: 0.4816, feeAsset: "USDT", realizedPnl: 25.5, source: "external",
+      },
+    }, t0 + 1);
+    notifier.observe({
+      seq: 4, ts: t0 + 1, topic: "trade.order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "STANDARD",
+        orderType: "MARKET", side: "SELL", positionSide: "BOTH", status: "FILLED",
+        qty: 30, filledQty: 30, avgPrice: 120.4, exchangeOrderId: "fixture-order-1", source: "external",
+      },
+    }, t0 + 1);
+    notifier.observe({
+      seq: 5, ts: t0 + 1, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-2",
+        exchangeOrderId: "fixture-order-1", side: "SELL", positionSide: "BOTH",
+        qty: 20, price: 120.4, fee: 0.9632, feeAsset: "USDT", realizedPnl: 51.0, source: "external",
+      },
+    }, t0 + 1);
+    notifier.observe({
+      seq: 6, ts: t0 + 3, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "TAKE_PROFIT_MARKET", side: "SELL", positionSide: "BOTH",
+        closePosition: true, triggerPrice: 120.5, status: "TRIGGERED",
+        source: "external", algoId: "fixture-algo-1", actualOrderId: "fixture-order-1",
+      },
+    }, t0 + 3);
+    notifier.observe({
+      seq: 7, ts: t0 + 3, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "TAKE_PROFIT_MARKET", side: "SELL", positionSide: "BOTH",
+        closePosition: true, triggerPrice: 120.5, status: "FINISHED",
+        source: "external", algoId: "fixture-algo-1", actualOrderId: "fixture-order-1",
+      },
+    }, t0 + 3);
+
+    // Advance far past hold timers to confirm zero leaked standalone fill/triggered notices!
+    while (await notifier.dispatchOne("feishu", t0 + 5_000)) {}
+    expect(delivered).toHaveLength(2);
+    expect(delivered[0].title).toBe("条件单触发中 · EXAMPLEUSDT");
+    expect(delivered[0].summary).toContain("市价止盈");
+    expect(delivered[0].summary).toContain("120.5");
+
+    expect(delivered[1].title).toBe("条件单已完成 · EXAMPLEUSDT");
+    expect(delivered[1].tone).toBe("green");
+    expect(delivered[1].summary).toBe("市价止盈 · 卖出 30 @ 120.4");
+    expect(delivered[1].fields).toEqual(expect.arrayContaining([
+      { label: "成交数量", value: "30（2 笔）" },
+      { label: "成交均价", value: "120.4" },
+      { label: "成交额", value: "3,612.00 USDT" },
+      { label: "已实现盈亏", value: "+76.50 USDT" },
+      { label: "手续费", value: "1.4448 USDT" },
+      { label: "触发价", value: "120.5" },
+      { label: "条件单号", value: "fixture-algo-1" },
+      { label: "订单号", value: "fixture-order-1" },
+    ]));
+
+    // Case B: Reverse order — FINISHED arrives BEFORE ORDER_TRADE_UPDATE / fills
+    delivered.length = 0;
+    const t1 = t0 + 10_000;
+    notifier.observe({
+      seq: 10, ts: t1, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "STOP_MARKET", side: "BUY", positionSide: "BOTH",
+        closePosition: true, triggerPrice: 125, status: "TRIGGERING",
+        source: "strategy", runId: "fixture-run-1", algoId: "fixture-algo-2",
+      },
+    }, t1);
+    notifier.observe({
+      seq: 11, ts: t1 + 2, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "STOP_MARKET", side: "BUY", positionSide: "BOTH",
+        closePosition: true, triggerPrice: 125, status: "FINISHED",
+        source: "strategy", runId: "fixture-run-1", algoId: "fixture-algo-2", actualOrderId: "fixture-order-2",
+      },
+    }, t1 + 2);
+    // At t1 + 10ms, FINISHED is still waiting for child order fills (only TRIGGERING is due).
+    while (await notifier.dispatchOne("feishu", t1 + 10)) {}
+    expect(delivered.map(n => n.title)).toEqual(["条件单触发中 · EXAMPLEUSDT"]);
+
+    // Child order fills arrive 25ms later -> FINISHED immediately flushes with aggregated fill summary!
+    notifier.observe({
+      seq: 12, ts: t1 + 25, topic: "trade.order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "STANDARD",
+        orderType: "MARKET", side: "BUY", positionSide: "BOTH", status: "FILLED",
+        qty: 40, filledQty: 40, avgPrice: 125.05, exchangeOrderId: "fixture-order-2", source: "strategy", runId: "fixture-run-1",
+      },
+    }, t1 + 25);
+    notifier.observe({
+      seq: 13, ts: t1 + 25, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-3",
+        exchangeOrderId: "fixture-order-2", side: "BUY", positionSide: "BOTH",
+        qty: 15, price: 125.02, fee: 0.75, feeAsset: "USDT", realizedPnl: -30.5, source: "strategy", runId: "fixture-run-1",
+      },
+    }, t1 + 25);
+    notifier.observe({
+      seq: 14, ts: t1 + 25, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-4",
+        exchangeOrderId: "fixture-order-2", side: "BUY", positionSide: "BOTH",
+        qty: 25, price: 125.068, fee: 1.25, feeAsset: "USDT", realizedPnl: -50.7, source: "strategy", runId: "fixture-run-1",
+      },
+    }, t1 + 25);
+
+    while (await notifier.dispatchOne("feishu", t1 + 5_000)) {}
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1].title).toBe("条件单已完成 · EXAMPLEUSDT");
+    expect(delivered[1].summary).toBe("市价止损 · 买入 40 @ 125.05");
+    expect(delivered[1].fields?.some(f => f.label === "成交数量" && f.value === "40（2 笔）")).toBe(true);
+    expect(delivered[1].fields?.some(f => f.label === "已实现盈亏" && f.value === "-81.20 USDT")).toBe(true);
+
+    // Case C: Resting LIMIT conditional order finishes with 0 fills, then fills later -> late fill still notifies!
+    delivered.length = 0;
+    const t2 = t0 + 25_000;
+    notifier.observe({
+      seq: 20, ts: t2, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "TAKE_PROFIT", side: "BUY", positionSide: "BOTH",
+        qty: 10, triggerPrice: 110.5, price: 110.4, status: "TRIGGERING",
+        source: "manual", algoId: "fixture-algo-3",
+      },
+    }, t2);
+    notifier.observe({
+      seq: 21, ts: t2 + 2, topic: "trade.order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "STANDARD",
+        orderType: "LIMIT", side: "BUY", positionSide: "BOTH", status: "NEW",
+        qty: 10, filledQty: 0, price: 110.4, exchangeOrderId: "fixture-order-3", source: "manual",
+      },
+    }, t2 + 2);
+    notifier.observe({
+      seq: 22, ts: t2 + 3, topic: "trade.algo_order", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", kind: "CONDITIONAL",
+        orderType: "TAKE_PROFIT", side: "BUY", positionSide: "BOTH",
+        qty: 10, triggerPrice: 110.5, price: 110.4, status: "FINISHED",
+        source: "manual", algoId: "fixture-algo-3", actualOrderId: "fixture-order-3",
+      },
+    }, t2 + 3);
+    while (await notifier.dispatchOne("feishu", t2 + 2_000)) {}
+    expect(delivered.map(n => n.title)).toEqual(["条件单触发中 · EXAMPLEUSDT", "条件单已完成 · EXAMPLEUSDT"]);
+    expect(delivered[1].fields?.some(f => f.label === "状态" && f.value === "已完成（挂单中）")).toBe(true);
+
+    // 10s later the resting limit order fills -> delivers a normal 成交通知.
+    notifier.observe({
+      seq: 23, ts: t2 + 10_000, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-5",
+        exchangeOrderId: "fixture-order-3", side: "BUY", positionSide: "BOTH",
+        qty: 10, price: 110.4, fee: 0.2208, feeAsset: "USDT", realizedPnl: 30.0, source: "manual",
+      },
+    }, t2 + 10_000);
+    while (await notifier.dispatchOne("feishu", t2 + 12_000)) {}
+    expect(delivered).toHaveLength(3);
+    expect(delivered[2].title).toBe("成交通知 · EXAMPLEUSDT");
+
+    // Case D: Standalone non-algo order with 2 partial fills merges into 1 aggregated 成交通知.
+    delivered.length = 0;
+    const t3 = t0 + 45_000;
+    notifier.observe({
+      seq: 30, ts: t3, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-6",
+        exchangeOrderId: "fixture-order-4", side: "SELL", positionSide: "BOTH",
+        qty: 10, price: 120.3, fee: 0.48, feeAsset: "USDT", realizedPnl: 0, source: "manual",
+      },
+    }, t3);
+    notifier.observe({
+      seq: 31, ts: t3 + 5, topic: "trade.fill", source: "account:fixture-account",
+      payload: {
+        mode: "live", accountId: "fixture-account", symbol: "EXAMPLEUSDT", tradeId: "fixture-trade-7",
+        exchangeOrderId: "fixture-order-4", side: "SELL", positionSide: "BOTH",
+        qty: 20, price: 120.33, fee: 0.96, feeAsset: "USDT", realizedPnl: 0, source: "manual",
+      },
+    }, t3 + 5);
+    while (await notifier.dispatchOne("feishu", t3 + 2_000)) {}
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].title).toBe("成交通知 · EXAMPLEUSDT");
+    expect(delivered[0].summary).toBe("卖出 30 @ 120.32");
+    expect(delivered[0].fields?.some(f => f.label === "成交数量" && f.value === "30（2 笔）")).toBe(true);
+  } finally {
+    db.close();
+  }
+});

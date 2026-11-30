@@ -31,6 +31,6 @@ const server = await startStorage(settings, storage, auth, registry, {
 const abort = new AbortController();
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => abort.abort());
 console.log("quant-storage listening on " + server.url);
-await Promise.all([ingest(settings.dataDir, storage, auth, abort.signal), history.run(abort.signal)]);
+await Promise.all([ingest(settings.dataDir, storage, auth, abort.signal, settings.symbols), history.run(abort.signal)]);
 await server.stop(true);
 storage.close();

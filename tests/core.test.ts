@@ -27,6 +27,7 @@ import { checkExposure, normalizeOrder, validateFilters } from "../src/core/risk
 import { startRuntime } from "../src/core/runtime-server";
 import { planCancel, Supervisor } from "../src/core/supervisor";
 import { T3WebhookDispatcher } from "../src/core/t3-webhook";
+import { buildManagedScript } from "../src/shared/script-builder";
 import { openStorage } from "../src/storage/db";
 import { writeLedger, writeTimeseries } from "../src/storage/ingestor";
 
@@ -779,6 +780,82 @@ test("TRADIFI_PERPETUAL (NVDAUSDT) and One-Way Mode positions, risk checks, and 
     );
     expect(keepRes).toEqual([]);
     market.close();
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildManagedScript runs validation out-of-process without blocking the event loop", async () => {
+  const dir = await workspace();
+  try {
+    const planScript = [
+      `import { harness, trade } from "@quant/tools";`,
+      `harness.onHandover(() => {});`,
+      `await trade.openShort({ type: "MARKET", qty: 1, clientOrderId: "nonblock-1" });`,
+      `await harness.complete({ ok: true });`,
+    ].join("\n");
+    await writeFile(join(dir, "plans/nonblock.ts"), planScript);
+
+    let maxLag = 0;
+    let ticks = 0;
+    let expected = performance.now() + 25;
+    const timer = setInterval(() => {
+      const now = performance.now();
+      maxLag = Math.max(maxLag, now - expected);
+      expected = now + 25;
+      ticks++;
+    }, 25);
+    try {
+      const artifact = await buildManagedScript(dir, "plans/nonblock.ts", "plan");
+      expect(artifact.planName).toBe("nonblock.ts");
+      expect(artifact.codeHash).toMatch(/^[a-f0-9]{64}$/);
+    } finally {
+      clearInterval(timer);
+    }
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(maxLag).toBeLessThan(200);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("PublicMarket.configure observes only configured primary symbols on mainnet and testnet", async () => {
+  const dir = await workspace();
+  const db = openDb(join(dir, "state/core.db"), schema);
+  try {
+    const bus = new EventBus(db);
+    const cfg = {
+      dataDir: dir, secretsDir: dir, defaultSymbol: "SOLUSDT", symbols: ["SOLUSDT"],
+      binance: {
+        mainnetRest: "https://fapi.binance.com", mainnetWs: "wss://127.0.0.1:1",
+        testnetRest: "https://demo-fapi.binance.com", testnetWs: "wss://127.0.0.1:2",
+        ipWeightLimitPerMin: 1800, publicRestCacheTtlMs: {},
+      },
+      liveAccounts: {
+        main: { allowedSymbols: ["SOLUSDT"], marginType: "CROSSED", positionMode: "auto", initialLeverage: 10, risk: { maxLeverage: 20, maxOrdersPerMin: 30 }, labels: [] },
+      },
+      shadowAccounts: {
+        demo: { allowedSymbols: ["SOLUSDT", "BTCUSDT", "ETHUSDT"], marginType: "CROSSED", positionMode: "auto", initialLeverage: 10, risk: { maxLeverage: 10, maxOrdersPerMin: 30 }, labels: [] },
+      },
+      shadowMarketSource: "testnet" as const,
+      im: {},
+      t3: { enabled: false, dedupCooldownSec: 300, dailyMaxTasks: 50, maxPerRunPerHour: 10 },
+      watchdog: {},
+    } as HarnessConfig;
+    const market = new PublicMarket(cfg, bus, { mainnet: new WeightBucket(1800), testnet: new WeightBucket(1800) });
+    try {
+      market.configure(cfg);
+      const h = market.health();
+      expect(Object.keys(h.freshness.mainnet)).toEqual(["SOLUSDT"]);
+      expect(Object.keys(h.freshness.testnet)).toEqual(["SOLUSDT"]);
+
+      // When shadowMarketSource is mainnet, testnet observes 0 full streams.
+      market.configure({ ...cfg, shadowMarketSource: "mainnet" });
+      expect(Object.keys(market.health().freshness.testnet)).toEqual([]);
+    } finally {
+      market.close();
+    }
   } finally {
     db.close();
     await rm(dir, { recursive: true, force: true });

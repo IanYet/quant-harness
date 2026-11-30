@@ -116,3 +116,20 @@ export function validateFile(entry: string, sdk: string, project: string, kind: 
   }));
   return [...new Map([...syntax, ...diagnostics].map(diag => [JSON.stringify(diag), diag])).values()];
 }
+
+if (import.meta.main) {
+  try {
+    const raw = await Bun.stdin.text();
+    const { entry, sdk, project, kind } = JSON.parse(raw) as {
+      entry: string;
+      sdk: string;
+      project: string;
+      kind: RunKind;
+    };
+    const diagnostics = validateFile(entry, sdk, project, kind);
+    process.stdout.write(JSON.stringify(diagnostics));
+  } catch (error) {
+    process.stderr.write(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+}

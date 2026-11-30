@@ -1,14 +1,50 @@
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { RunKind } from "./config";
 import { atomicFile, sha256 } from "./fs";
 import { bad, Fault, missing, str } from "./http";
-import { validateFile, type Diagnostic } from "./script-validator";
+import type { Diagnostic } from "./script-validator";
 
 export const projectRoot = resolve(import.meta.dir, "../..");
+const validatorEntry = fileURLToPath(new URL("./script-validator.ts", import.meta.url));
+const VALIDATE_TIMEOUT_MS = 60_000;
 export const strategyIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}@v[1-9][0-9]*$/;
 export const scriptNamePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.ts$/;
+
+/** Runs synchronous TypeScript type-checking + AST inspection in an isolated child process so quant-core/quant-storage never stall their event loop. */
+async function validateInSubprocess(entry: string, sdk: string, project: string, kind: RunKind): Promise<Diagnostic[]> {
+  const payload = new TextEncoder().encode(JSON.stringify({ entry, sdk, project, kind }));
+  const proc = Bun.spawn([process.execPath, "--no-env-file", validatorEntry], {
+    cwd: project,
+    stdin: payload,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { proc.kill("SIGKILL"); } catch {}
+  }, VALIDATE_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      throw new Error(`Script validation timed out after ${VALIDATE_TIMEOUT_MS}ms`);
+    }
+    if (exitCode !== 0) {
+      throw new Error(`Script validation failed (exit ${exitCode}): ${stderr.trim() || stdout.trim()}`);
+    }
+    return JSON.parse(stdout) as Diagnostic[];
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface Artifact {
   artifactPath: string;
@@ -79,7 +115,7 @@ export async function compileManagedSource(
     const entry = join(temp, "script.ts");
     await writeFile(entry, source);
     const sdkEntry = join(sdk, "index.ts");
-    const diagnostics = validateFile(entry, sdkEntry, projectRoot, kind);
+    const diagnostics = await validateInSubprocess(entry, sdkEntry, projectRoot, kind);
     if (!build || diagnostics.some(item => item.level === "error")) return { diagnostics };
     const result = await Bun.build({
       entrypoints: [entry],
