@@ -1,9 +1,10 @@
+import { unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { config, initLayout, socketPath } from "../shared/config";
+import { config, initLayout, watchdogStatusPath } from "../shared/config";
 import { openDb } from "../shared/db";
-import { handler, integer, missing } from "../shared/http";
-import { serveUnix } from "../shared/uds";
-import { imSettings } from "../notifier/settings";
+import { atomicFile } from "../shared/fs";
+import { integer } from "../shared/http";
+import { imSettings } from "../shared/im";
 import { EmergencyCancel } from "./emergency-cancel";
 import { FallbackAlerts } from "./fallback-alert";
 import { probe } from "./probes";
@@ -15,16 +16,29 @@ const db = openDb(join(settings.dataDir, "state/watchdog.db"), [
   "CREATE TABLE emergency_done(key TEXT PRIMARY KEY, ts INTEGER NOT NULL);",
   "CREATE TABLE fallback_outbox(id INTEGER PRIMARY KEY, channel TEXT NOT NULL, note TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);",
 ].join("\n"), 0o600);
+
 const emergency = new EmergencyCancel(db, settings);
 const alerts = new FallbackAlerts(imSettings(settings), db);
-let health: Record<string, unknown> = { ok: true, pid: process.pid };
-const server = await serveUnix(socketPath(settings.dataDir, "watchdog"), handler((req, url) =>
-  req.method === "GET" && url.pathname === "/v1/health" ? health : missing("Unknown watchdog endpoint")));
 const abort = new AbortController();
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => abort.abort());
-const interval = integer(settings.watchdog.intervalSec ?? 10, "intervalSec", 1, 300) * 1000;
+const intervalSec = integer(settings.watchdog.intervalSec ?? 10, "intervalSec", 1, 300);
+const interval = intervalSec * 1000;
+const statusFile = watchdogStatusPath(settings.dataDir);
 const outbox = alerts.deliver(abort.signal);
-console.log("quant-watchdog listening on " + server.url);
+
+async function writeStatus(doc: Record<string, unknown>) {
+  await atomicFile(statusFile, JSON.stringify(doc), 0o640).catch(() => {});
+}
+
+await writeStatus({ ok: true, healthy: true, pid: process.pid, intervalSec, checkedAt: Date.now(), issues: [] });
+console.log("quant-watchdog running (pid=" + process.pid + ", interval=" + intervalSec + "s)");
+
+// Brief startup grace period so simultaneous boot with quant-core/quant-storage avoids spurious initial alerts.
+await new Promise<void>(resolve => {
+  function stop() { clearTimeout(timer); abort.signal.removeEventListener("abort", stop); resolve(); }
+  const timer = setTimeout(stop, Math.min(3000, interval));
+  abort.signal.addEventListener("abort", stop, { once: true });
+});
 
 while (!abort.signal.aborted) {
   const started = Date.now();
@@ -33,14 +47,30 @@ while (!abort.signal.aborted) {
     for (const [id, symbols] of current.liveSymbols ?? []) {
       if (Object.hasOwn(settings.liveAccounts, id)) settings.liveAccounts[id].allowedSymbols = symbols;
     }
-    const cancellationIssues = await emergency.inspect(current.coreAvailable, abort.signal);
+    const cancellationIssues = await emergency.inspect(current.coreAvailable, abort.signal, current.corePid);
     const issues = [...current.issues, ...cancellationIssues];
     alerts.update(issues);
-    health = { ...current, issues, ok: true, healthy: !issues.length, pid: process.pid, checkedAt: Date.now(),
-      consecutiveCoreFailures: emergency.consecutiveFailures };
+    await writeStatus({
+      ok: true,
+      healthy: !issues.length,
+      pid: process.pid,
+      intervalSec,
+      checkedAt: Date.now(),
+      consecutiveCoreFailures: emergency.consecutiveFailures,
+      services: current.services,
+      pendingStorageEvents: current.pendingStorageEvents,
+      issues,
+    });
   } catch (error) {
     console.warn("Watchdog cycle failed", (error as Error).message);
-    health = { ...health, healthy: false, detail: (error as Error).message };
+    await writeStatus({
+      ok: true,
+      healthy: false,
+      pid: process.pid,
+      intervalSec,
+      checkedAt: Date.now(),
+      detail: (error as Error).message,
+    });
   }
   if (!abort.signal.aborted) {
     const delay = Math.max(100, interval - (Date.now() - started));
@@ -51,5 +81,7 @@ while (!abort.signal.aborted) {
     });
   }
 }
-await Promise.all([server.stop(true), outbox]);
+
+await outbox;
 db.close();
+await unlink(statusFile).catch(() => {});

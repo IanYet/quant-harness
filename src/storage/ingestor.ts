@@ -1,10 +1,9 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import type { BusEvent, ControlFrame } from "../shared/events";
+import type { BusEvent, BusFrame, ControlFrame } from "../shared/events";
 import { CONSUMER_TOPICS } from "../shared/events";
 import type { ServiceAuth } from "../shared/auth";
 import { socketPath } from "../shared/config";
 import { call, readNdjson, unixFetch, withQuery } from "../shared/uds";
-import type { BusFrame } from "../shared/events";
 import type { Storage } from "./db";
 
 type Row = Record<string, SQLQueryBindings>;
@@ -29,12 +28,20 @@ const orderUpdate = orderConflict("orders", "exchange_order_id", "status",
 const algoUpdate = orderConflict("algo_orders", "algo_id", "algo_status",
   ["client_algo_id", "trigger_price", "price", "callback_rate", "working_type", "algo_status", "actual_order_id", "updated_at"]);
 
+function inferRunOwner(db: Database, mode: string, accountId: string, ts: number) {
+  const row = db.query<{ run_id: string; strategy_id: string | null }, [string, string, number, number]>(
+    "SELECT run_id, strategy_id FROM runs WHERE mode=? AND account_id=? AND started_at<=? AND (ended_at IS NULL OR ended_at>=?) ORDER BY started_at DESC LIMIT 1",
+  ).get(mode, accountId, ts, ts);
+  return row ? { run_id: row.run_id, strategy_id: row.strategy_id } : { run_id: null, strategy_id: null };
+}
+
 function ledgerEvent(db: Database, { topic, seq, ts, payload }: BusEvent) {
   const p = payload as Row;
   const [group, kind] = topic.split(".");
   const mode = group === "shadow" ? "shadow" : "live";
   const account = { mode, account_id: p.accountId };
   const owner = { source: p.source ?? "external", run_id: p.runId ?? null, strategy_id: p.strategyId ?? null };
+
   if (group === "trade" || group === "shadow") {
     switch (kind) {
       case "order":
@@ -52,7 +59,8 @@ function ledgerEvent(db: Database, { topic, seq, ts, payload }: BusEvent) {
         insert(db, "algo_orders", {
           ...account, ...owner, epoch: p.epoch ?? null, symbol: p.symbol, algo_id: p.algoId,
           client_algo_id: p.clientAlgoId ?? null, side: p.side, position_side: p.positionSide,
-          order_type: p.orderType, qty: p.qty, trigger_price: p.triggerPrice ?? null, price: p.price ?? null,
+          order_type: p.orderType, qty: p.qty, close_position: p.closePosition ? 1 : 0,
+          trigger_price: p.triggerPrice ?? null, price: p.price ?? null,
           callback_rate: p.callbackRate ?? null, working_type: p.workingType ?? null, algo_status: p.status,
           actual_order_id: p.actualOrderId ?? null, created_at: p.createdAt ?? ts, updated_at: p.updatedAt ?? ts,
         }, algoUpdate);
@@ -65,12 +73,23 @@ function ledgerEvent(db: Database, { topic, seq, ts, payload }: BusEvent) {
         }, "ON CONFLICT(mode,account_id,symbol,trade_id) DO UPDATE SET source=excluded.source,run_id=excluded.run_id," +
           "strategy_id=excluded.strategy_id,client_order_id=excluded.client_order_id WHERE fills.source='external' AND excluded.source<>'external'");
         break;
-      case "income":
+      case "income": {
+        const incomeTs = Number(p.ts ?? ts);
+        const fallback = p.runId ? null : inferRunOwner(db, mode, String(p.accountId), incomeTs);
         insert(db, "account_income", {
-          ...account, symbol: p.symbol ?? null, income_type: p.incomeType, tran_id: p.tranId,
-          asset: p.asset, amount: String(p.amount), ts: p.ts ?? ts,
-        });
+          ...account,
+          symbol: p.symbol ?? null,
+          income_type: p.incomeType,
+          tran_id: p.tranId,
+          asset: p.asset,
+          amount: String(p.amount),
+          run_id: p.runId ?? fallback?.run_id ?? null,
+          strategy_id: p.strategyId ?? fallback?.strategy_id ?? null,
+          ts: incomeTs,
+        }, "ON CONFLICT(mode,account_id,income_type,tran_id) DO UPDATE SET " +
+          "run_id=COALESCE(account_income.run_id,excluded.run_id),strategy_id=COALESCE(account_income.strategy_id,excluded.strategy_id)");
         break;
+      }
       case "account":
         insert(db, "account_snapshots", {
           ...account, seq, wallet_balance: p.walletBalance, available_balance: p.availableBalance,
@@ -92,23 +111,37 @@ function ledgerEvent(db: Database, { topic, seq, ts, payload }: BusEvent) {
   } else if (topic === "sys.operation") {
     insert(db, "operation_audit", {
       seq, operation_id: p.operationId, action: p.action, actor: p.actor, source: p.source,
-      target_json: JSON.stringify(payload.target ?? {}), confirmation_ref: p.confirmationRef ?? null,
-      reason: p.reason ?? null, result: p.result, ts,
+      target_json: JSON.stringify(payload.target ?? {}), reason: p.reason ?? null, result: p.result, ts,
     });
+  } else if (topic === "sys.run_lifecycle") {
+    const target = (payload.target ?? {}) as { strategyId?: string; planName?: string };
+    const summaryJson = payload.completionSummary ? JSON.stringify(payload.completionSummary) : null;
+    insert(db, "runs", {
+      run_id: p.runId,
+      mode: p.mode,
+      run_kind: p.runKind ?? "strategy",
+      account_id: p.accountId ?? null,
+      epoch: p.epoch ?? 0,
+      strategy_id: target.strategyId ?? null,
+      plan_name: target.planName ?? null,
+      code_hash: p.codeHash ?? "",
+      source_hash: p.sourceHash ?? null,
+      source_code: typeof payload.sourceCode === "string" ? payload.sourceCode : null,
+      status: p.status,
+      completion_summary_json: summaryJson,
+      log_path: p.logPath ?? null,
+      started_at: p.startedAt ?? ts,
+      ended_at: p.endedAt ?? null,
+    }, "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status," +
+      "completion_summary_json=COALESCE(excluded.completion_summary_json,runs.completion_summary_json)," +
+      "source_code=COALESCE(runs.source_code,excluded.source_code)," +
+      "log_path=COALESCE(excluded.log_path,runs.log_path)," +
+      "ended_at=COALESCE(excluded.ended_at,runs.ended_at)");
   }
 }
 
 function seriesEvent(db: Database, { topic, seq, ts, source, payload }: BusEvent) {
   const p = payload as Row;
-  if (topic === "data.sample") {
-    const updated = Number(p.ingestedTs ?? ts);
-    insert(db, "datasets", {
-      dataset: p.dataset, schema_hint_json: null, ttl_sec: p.ttlSec ?? 300, last_sample_ts: p.ts, last_seq: seq, updated_at: updated,
-    }, "ON CONFLICT(dataset) DO UPDATE SET last_sample_ts=excluded.last_sample_ts,last_seq=excluded.last_seq,updated_at=excluded.updated_at");
-    insert(db, "data_samples", { dataset: p.dataset, seq, ts: p.ts, ingested_ts: updated, sample_key: p.key ?? null,
-      payload_json: JSON.stringify(payload.payload) });
-    return;
-  }
   if (source !== "binance.mainnet") return;
   if (topic === "sys.market_gap") {
     insert(db, "market_gaps", { through_seq: seq, start_ts: p.startTs, end_ts: p.endTs });
@@ -116,33 +149,26 @@ function seriesEvent(db: Database, { topic, seq, ts, source, payload }: BusEvent
   }
   switch (topic) {
     case "market.kline":
-      if (payload.closed === true) insert(db, "klines", {
-        symbol: p.symbol, interval: p.interval, open_time: p.openTime, close_time: p.closeTime,
-        open: p.o, high: p.h, low: p.l, close: p.c, volume: p.v, quote_volume: p.quoteVolume,
-      });
+      if (payload.closed === true) {
+        insert(db, "klines", {
+          symbol: p.symbol, interval: p.interval, open_time: p.openTime, close_time: p.closeTime,
+          open: p.o, high: p.h, low: p.l, close: p.c, volume: p.v, quote_volume: p.quoteVolume,
+        });
+      }
       break;
-    case "market.mark_price": {
-      const minute = Math.floor(Number(p.eventTs ?? ts) / 60_000) * 60_000;
-      const book = db.query<{ bid: number; ask: number }, SQLQueryBindings[]>(
-        "SELECT bid,ask FROM latest_books WHERE symbol=? AND ts<?").get(p.symbol, minute + 60_000);
+    case "market.metrics":
       insert(db, "market_metrics", {
-        symbol: p.symbol, ts: minute, mark_price: p.markPrice, index_price: p.indexPrice, funding_rate: p.fundingRate,
-        next_funding_time: p.nextFundingTime, bid: book?.bid ?? null, ask: book?.ask ?? null,
+        symbol: p.symbol, ts: p.ts ?? ts, mark_price: p.markPrice, index_price: p.indexPrice,
+        funding_rate: p.fundingRate, next_funding_time: p.nextFundingTime,
+        bid: p.bid ?? null, ask: p.ask ?? null,
       }, "ON CONFLICT(symbol,ts) DO UPDATE SET mark_price=excluded.mark_price,index_price=excluded.index_price," +
-        "funding_rate=excluded.funding_rate,next_funding_time=excluded.next_funding_time");
+        "funding_rate=excluded.funding_rate,next_funding_time=excluded.next_funding_time," +
+        "bid=COALESCE(excluded.bid,market_metrics.bid),ask=COALESCE(excluded.ask,market_metrics.ask)");
       break;
-    }
-    case "market.book_ticker": {
-      const time = Number(p.eventTs ?? ts);
-      insert(db, "latest_books", { symbol: p.symbol, ts: time, bid: p.bid, ask: p.ask },
-        "ON CONFLICT(symbol) DO UPDATE SET ts=excluded.ts,bid=excluded.bid,ask=excluded.ask WHERE excluded.ts >= latest_books.ts");
-      db.query("UPDATE market_metrics SET bid=?,ask=? WHERE symbol=? AND ts=? AND ? >= (SELECT ts FROM latest_books WHERE symbol=?)")
-        .run(p.bid, p.ask, p.symbol, Math.floor(time / 60_000) * 60_000, time, p.symbol);
-      break;
-    }
     case "market.funding_rate":
-      insert(db, "funding_rates", { symbol: p.symbol, funding_time: p.fundingTime,
-        funding_rate: p.fundingRate, mark_price: p.markPrice ?? null });
+      insert(db, "funding_rates", {
+        symbol: p.symbol, funding_time: p.fundingTime, funding_rate: p.fundingRate, mark_price: p.markPrice ?? null,
+      });
       break;
     case "market.liquidation":
       insert(db, "liquidations", {
@@ -191,6 +217,7 @@ export async function ingest(dir: string, storage: Storage, auth: ServiceAuth, s
       let acking: Promise<void> | undefined;
       let acked = 0;
       let streamActive = true;
+
       function flush() {
         writeLedger(storage.ledger, events, through);
         writeTimeseries(storage.timeseries, events, through, gaps);
@@ -205,18 +232,22 @@ export async function ingest(dir: string, storage: Storage, auth: ServiceAuth, s
             .finally(() => { acking = undefined; });
         }
       }
+
       const timer = setInterval(() => {
         if (streamActive && through > acked) {
           try { flush(); } catch (error) { console.error("Storage commit failed", error); }
         }
       }, 200);
+
       try {
         for await (const frame of readNdjson<BusFrame>(res)) {
           if ("seq" in frame) {
             events.push(frame);
             through = frame.seq;
-          } else if (frame.type === "gap") gaps.push(frame);
-          else if (frame.type === "watermark") through = Math.max(through, frame.throughSeq);
+          } else if ("type" in frame) {
+            if (frame.type === "gap") gaps.push(frame);
+            else if (frame.type === "watermark") through = Math.max(through, frame.throughSeq);
+          }
           if (events.length >= 200 || Date.now() - lastFlush >= 200) flush();
         }
       } finally {

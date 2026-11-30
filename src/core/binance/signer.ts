@@ -8,6 +8,9 @@ export class WeightBucket {
   private readonly quota = new Map<string, { window: number; count: number }>();
   constructor(readonly limit: number, readonly reserve = Math.max(20, Math.floor(limit * 0.15))) {}
 
+  get cooldownUntil() { return this.cooldown; }
+  get usedInWindow() { return this.used; }
+
   take(weight: number, priority = false, group?: { key: string; limit: number }) {
     const time = Date.now();
     if (time < this.cooldown) throw new Fault(429, "RATE_LIMITED", "Binance retry window is still active");
@@ -57,23 +60,50 @@ export function exchangeJson(text: string, exactIds: boolean): unknown {
 
 export class BinanceRest {
   private offset = 0;
+  private syncedAt = 0;
   private clockSync?: Promise<void>;
   constructor(readonly base: string, readonly bucket: WeightBucket, private readonly keys?: Keys) {}
+
+  /** Authoritative exchange-aligned clock in Unix ms. */
+  serverNow(): number {
+    return Date.now() + this.offset;
+  }
+
+  get clockOffsetMs(): number {
+    return this.offset;
+  }
+
+  async syncClock(): Promise<number> {
+    this.clockSync ??= (async () => {
+      const start = Date.now();
+      const { serverTime } = await this.send<{ serverTime: number }>("/fapi/v1/time", {}, { weight: 1, priority: true });
+      this.offset = serverTime - Math.round((Date.now() + start) / 2);
+      this.syncedAt = Date.now();
+    })().finally(() => { this.clockSync = undefined; });
+    await this.clockSync;
+    return this.offset;
+  }
 
   async request<T>(path: string, params: Params = {}, opts: RequestOptions = {}): Promise<T> {
     try { return await this.send<T>(path, params, opts); }
     catch (error) {
       if (opts.signed && error instanceof BinanceError && error.binanceCode === -1021) {
-        this.clockSync ??= (async () => {
-          const start = Date.now();
-          const { serverTime } = await this.send<{ serverTime: number }>("/fapi/v1/time", {}, { weight: 1, priority: true });
-          this.offset = serverTime - Math.round((Date.now() + start) / 2);
-        })().finally(() => { this.clockSync = undefined; });
-        await this.clockSync;
+        await this.syncClock();
         return this.send<T>(path, params, opts);
       }
       throw error;
     }
+  }
+
+  private observeClockHeader(headers: Headers, receivedAt: number) {
+    // Only use HTTP Date header as coarse drift correction when explicit /time sync hasn't happened recently.
+    if (receivedAt - this.syncedAt < 300_000 && this.syncedAt > 0) return;
+    const rawDate = headers.get("date");
+    if (!rawDate) return;
+    const serverMs = Date.parse(rawDate);
+    if (!Number.isFinite(serverMs)) return;
+    const drift = serverMs - receivedAt;
+    if (Math.abs(drift) > 2500) this.offset = drift;
   }
 
   private async send<T>(path: string, params: Params, opts: RequestOptions): Promise<T> {
@@ -96,7 +126,9 @@ export class BinanceRest {
     let res: Response, data: unknown;
     try {
       res = await fetch(url, { method: opts.method ?? "GET", headers, signal, redirect: "error" });
+      const receivedAt = Date.now();
       this.bucket.observe(res.headers, res.status, minute);
+      this.observeClockHeader(res.headers, receivedAt);
       const text = await res.text();
       try { data = exchangeJson(text, !!this.keys); }
       catch { if (res.ok) throw new Error("Invalid exchange JSON"); }

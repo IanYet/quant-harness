@@ -1,9 +1,14 @@
 node_modules/
-/config/*.json
-!/config/*.example.json
+/config/*
+!/config/harness.example.json
+!/config/secrets.exchange.example.json
+!/config/secrets.im.example.json
+!/config/secrets.t3.example.json
 secrets/
 .secrets/
 .env*
 *.tsbuildinfo
 
 .quant/
+/strategies/
+/plans/

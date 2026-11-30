@@ -5,20 +5,32 @@ export interface BusEvent<T = Record<string, unknown>> {
   source: string;
   payload: T;
 }
+
+export interface CoalescedEvent<T = Record<string, unknown>> {
+  coalesced: true;
+  ts: number;
+  topic: string;
+  source: string;
+  payload: T;
+}
+
 export type ControlFrame =
   | { type: "gap"; topics: string[]; fromSeq: number; toSeq: number; fromTs?: number; toTs?: number }
   | { type: "watermark"; throughSeq: number }
   | { type: "heartbeat"; ts: number };
-export type BusFrame = BusEvent | ControlFrame;
 
-export const MARKET_TOPICS = ["market.kline", "market.book_ticker", "market.mark_price", "market.liquidation", "market.contract_info"];
-export const TRADING_TOPICS = ["order", "algo_order", "fill", "position", "account", "income", "risk_reject"];
-export const STORAGE_TOPICS = ["market.*", "trade.*", "shadow.*", "data.sample", "state.checkpoint", "sys.operation"];
+export type BusFrame = BusEvent | CoalescedEvent | ControlFrame;
+
+export const MARKET_TOPICS = ["market.kline", "market.book_ticker", "market.mark_price", "market.liquidation", "market.contract_info"] as const;
+export const COALESCED_TOPICS = new Set<string>(["market.book_ticker", "market.mark_price"]);
+export const TRADING_TOPICS = ["order", "algo_order", "fill", "position", "account", "income", "risk_reject"] as const;
+export const STORAGE_TOPICS = [
+  "market.kline", "market.liquidation", "market.contract_info", "market.metrics", "market.funding_rate",
+  "trade.*", "shadow.*", "state.checkpoint", "sys.operation", "sys.run_lifecycle", "sys.market_gap",
+] as const;
+
 export const CONSUMER_TOPICS = {
   storage: STORAGE_TOPICS,
-  notifier: ["trade.fill", "shadow.fill", "trade.algo_order", "shadow.algo_order", "trade.risk_reject", "shadow.risk_reject",
-    "sys.proposal", "sys.kill_switch", "sys.notify", "sys.alert", "sys.run_lifecycle"],
-  agent: ["agent.request"],
 } as const;
 
 export function matches(topic: string, patterns: readonly string[]): boolean {

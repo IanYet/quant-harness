@@ -9,8 +9,6 @@
     "typecheck": "tsc --noEmit",
     "quant-core": "bun src/core/main.ts",
     "quant-storage": "bun src/storage/main.ts",
-    "quant-notifier": "bun src/notifier/main.ts",
-    "quant-agent": "bun src/agent/main.ts",
     "quant-watchdog": "bun src/watchdog/main.ts",
     "quant-mcp": "bun src/mcp/server.ts"
   },

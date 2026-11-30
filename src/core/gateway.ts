@@ -22,8 +22,7 @@ export interface ExchangeAccount {
 export interface Markets {
   snapshot(symbol: string, env?: "mainnet" | "testnet"): MarketSnapshot | Record<string, MarketSnapshot>;
   rest(endpoint: string, query: URLSearchParams, env?: "mainnet" | "testnet"): Promise<unknown>;
-  fast(specs: unknown, signal: AbortSignal): Response;
-  health(): { freshness: unknown; fastSubscriptions: unknown };
+  health(): { freshness: unknown };
 }
 
 export const accountKey = (mode: AccountMode, id: string) => mode + ":" + id;
@@ -32,6 +31,7 @@ export type AccountDirectory = Map<string, ExchangeAccount>;
 export function emptyLeg(symbol: string, side: PositionLeg["side"], leverage = 1): PositionLeg {
   return { symbol, side, qty: 0, entryPrice: 0, markPrice: 0, unrealizedPnl: 0, leverage, liquidationPrice: 0 };
 }
+
 export function legs(positions: Positions, symbol: string, leverage?: number) {
   return positions[symbol] ?? { long: emptyLeg(symbol, "LONG", leverage), short: emptyLeg(symbol, "SHORT", leverage) };
 }

@@ -1,6 +1,6 @@
 export type Params = Record<string, unknown>;
 export type Endpoint = "runtime" | "storage";
-export type Frame = { seq?: number; ts?: number; type?: string; throughSeq?: number; [key: string]: unknown };
+export type Frame = { seq?: number; ts?: number; type?: string; topic?: string; coalesced?: boolean; throughSeq?: number; [key: string]: unknown };
 
 export class QuantError extends Error {
   constructor(readonly code: string, message: string, readonly status?: number, readonly details?: unknown) {
@@ -27,23 +27,34 @@ export class UdsTransport {
   }
 
   async request<T>(endpoint: Endpoint, path: string, args?: Params, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
-    const result = await fetch(location(path, args), { unix: this.sockets[endpoint], method, redirect: "error",
-      headers: this.headers(body !== undefined), body: body === undefined ? undefined : JSON.stringify(body),
-      signal: signal ?? AbortSignal.timeout(30_000) });
+    const result = await fetch(location(path, args), {
+      unix: this.sockets[endpoint],
+      method,
+      redirect: "error",
+      headers: this.headers(body !== undefined),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: signal ?? AbortSignal.timeout(30_000),
+    });
     const value = await result.json() as { error?: { code: string; message: string; details?: unknown } };
-    if (!result.ok) throw new QuantError(value.error?.code ?? "HTTP_ERROR", value.error?.message ?? result.statusText, result.status, value.error?.details);
+    if (!result.ok) {
+      throw new QuantError(value.error?.code ?? "HTTP_ERROR", value.error?.message ?? result.statusText, result.status, value.error?.details);
+    }
     return value as T;
   }
 
-  async *stream<T>(path: string, args: Params, opts: { reliable?: boolean; signal?: AbortSignal } = {}): AsyncGenerator<T> {
+  async *stream<T>(path: string, args: Params, opts: { signal?: AbortSignal } = {}): AsyncGenerator<T> {
     let afterSeq = args.after_seq;
     const abort = new AbortController();
     const signal = opts.signal ? AbortSignal.any([abort.signal, opts.signal]) : abort.signal;
     try {
       while (!signal.aborted) {
         try {
-          const res = await fetch(location(path, { ...args, after_seq: afterSeq }), { unix: this.sockets.runtime,
-            headers: this.headers(false), redirect: "error", signal });
+          const res = await fetch(location(path, { ...args, after_seq: afterSeq }), {
+            unix: this.sockets.runtime,
+            headers: this.headers(false),
+            redirect: "error",
+            signal,
+          });
           if (!res.ok || !res.body) {
             const error = await res.json().catch(() => ({})) as { error?: { code: string; message: string } };
             throw new QuantError(error.error?.code ?? "STREAM_ERROR", error.error?.message ?? res.statusText, res.status);
@@ -63,7 +74,7 @@ export class UdsTransport {
                 if (frame.throughSeq !== undefined) afterSeq = frame.throughSeq;
                 if (frame.type === "gap") throw new QuantError("EVENT_GAP", "Historical market frames have expired", undefined, frame);
                 if (frame.seq !== undefined) afterSeq = frame.seq;
-                if (!opts.reliable || frame.seq !== undefined) yield frame as T;
+                if (frame.topic !== undefined) yield frame as T;
               }
               if (pending.length > 4 * 1024 * 1024) throw new QuantError("FRAME_TOO_LARGE", "Stream frame exceeds the limit");
             }

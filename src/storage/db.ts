@@ -4,9 +4,9 @@ import ledgerSchema from "./ledger.sql" with { type: "text" };
 import timeseriesSchema from "./timeseries.sql" with { type: "text" };
 
 export function openStorage(dir: string) {
-  const ledger = openDb(join(dir, "db", "ledger.db"), ledgerSchema);
+  const ledger = openDb(join(dir, "db", "ledger.db"), ledgerSchema, 0o640, "FULL");
   try {
-    const timeseries = openDb(join(dir, "db", "timeseries.db"), timeseriesSchema);
+    const timeseries = openDb(join(dir, "db", "timeseries.db"), timeseriesSchema, 0o640, "NORMAL");
     const cursor = () => {
       const sql = "SELECT last_seq FROM sync_cursor WHERE id=1";
       const ledgerSeq = ledger.query<{ last_seq: number }, []>(sql).get()!.last_seq;
@@ -19,4 +19,5 @@ export function openStorage(dir: string) {
     throw error;
   }
 }
+
 export type Storage = ReturnType<typeof openStorage>;

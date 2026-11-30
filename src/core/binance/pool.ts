@@ -3,14 +3,22 @@ import { bad } from "../../shared/http";
 import { accountKey } from "../gateway";
 import { Orders } from "../orders";
 import { BinanceAccount } from "./account-client";
+import type { Environment } from "./market-rest";
 import { PublicMarket } from "./public-ws";
 import { WeightBucket } from "./signer";
 
 export class AccountPool {
   private readonly accounts = new Map<string, BinanceAccount>();
   private readonly running: Promise<void>[] = [];
-  constructor(readonly settings: HarnessConfig, readonly orders: Orders, market: PublicMarket, bucket: WeightBucket) {
+
+  constructor(
+    readonly settings: HarnessConfig,
+    readonly orders: Orders,
+    market: PublicMarket,
+    buckets: Record<Environment, WeightBucket>,
+  ) {
     for (const [mode, accounts] of [["live", settings.liveAccounts], ["shadow", settings.shadowAccounts]] as const) {
+      const bucket = mode === "live" ? buckets.mainnet : buckets.testnet;
       for (const [id, config] of Object.entries(accounts)) {
         if (config.initialLeverage > config.risk.maxLeverage) bad("Initial leverage is above the risk cap for " + id);
         const client = new BinanceAccount(mode, id, config, settings.binance, credentials(settings, mode, id), bucket, market, orders);
@@ -38,7 +46,12 @@ export class AccountPool {
     for (const account of this.accounts.values()) {
       const source = account.mode === "live" ? next.liveAccounts : next.shadowAccounts;
       const after = source[account.id];
-      this.update(account.mode, account.id, { ...after, marginType: account.config.marginType, initialLeverage: account.config.initialLeverage });
+      this.update(account.mode, account.id, {
+        ...after,
+        marginType: account.config.marginType,
+        positionMode: account.config.positionMode,
+        initialLeverage: account.config.initialLeverage,
+      });
     }
   }
 

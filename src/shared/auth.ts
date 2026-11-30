@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { atomicFile } from "./fs";
 import { Fault } from "./http";
 
-export type Client = "cli" | "mcp" | "core" | "storage" | "notifier" | "agent" | "watchdog";
-const clients: Client[] = ["cli", "mcp", "core", "storage", "notifier", "agent", "watchdog"];
+export type Client = "cli" | "mcp" | "core" | "storage" | "watchdog";
+const clients: Client[] = ["cli", "mcp", "core", "storage", "watchdog"];
 
 export async function serviceAuth(dataDir: string) {
   const path = join(dataDir, "secrets", "control.key");

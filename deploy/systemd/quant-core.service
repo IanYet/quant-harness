@@ -1,23 +1,17 @@
 [Unit]
-Description=Quant Harness core
-Wants=network-online.target
+Description=Quant Harness core (v2)
 After=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/projects/quant-harness
-Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=QUANT_CONFIG_PATH=/etc/quant-harness/harness.json
-Environment=QUANT_DATA_DIR=/var/lib/quant-harness
-StateDirectory=quant-harness
-StateDirectoryMode=0750
+WorkingDirectory=%h/projects/quant-harness
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=QUANT_CONFIG_PATH=%h/projects/quant-harness/config/harness.json
 UMask=0027
-ExecStart=/home/ubuntu/.local/bin/bun /home/ubuntu/projects/quant-harness/src/core/main.ts
+ExecStart=%h/.local/bin/bun %h/projects/quant-harness/src/core/main.ts
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

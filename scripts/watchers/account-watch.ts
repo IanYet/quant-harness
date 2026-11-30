@@ -28,7 +28,9 @@ for await (const event of market.watch(["mark_price"])) {
       for (const leg of [pair.long, pair.short]) {
         if (leg.qty > 0 && leg.markPrice > 0 && leg.liquidationPrice > 0) {
           const gap = Math.abs(leg.markPrice - leg.liquidationPrice) / leg.markPrice;
-          if (gap < minLiquidationDistance) concerns.push(leg.symbol + " " + leg.side + " liquidation gap " + (gap * 100).toFixed(2) + "%");
+          if (gap < minLiquidationDistance) {
+            concerns.push(leg.symbol + " " + leg.side + " liquidation gap " + (gap * 100).toFixed(2) + "%");
+          }
         }
       }
     }
@@ -38,9 +40,14 @@ for await (const event of market.watch(["mark_price"])) {
     try { await notify.send({ level: "critical", title, body, dedupKey: title, cooldownSec: 300 }); }
     catch (error) { console.error("Could not queue risk alert", error); }
     try {
-      await agents.startTask({ title, prompt: "Investigate the margin risk for account " + account.accountId + ". Use read-only account and mainnet market data, and report the cause and evidence.",
-        visibility: "visible", dedupKey: title, cooldownSec: 600, context: { concerns } });
-    } catch (error) { console.error("Could not queue risk investigation", error); }
+      await agents.startTask({
+        title,
+        prompt: "Investigate the margin risk for account " + account.accountId + ". Use read-only account and mainnet market data, and report the cause and evidence.",
+        dedupKey: title,
+        cooldownSec: 600,
+        context: { concerns },
+      });
+    } catch (error) { console.error("Could not trigger T3 risk investigation", error); }
   }
   await state.save(status);
 }
