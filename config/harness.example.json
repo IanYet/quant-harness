@@ -41,6 +41,7 @@
     "coreTimeoutMs": "",
     "maxEventLoopLagMs": "",
     "maxPublicWsStaleSec": "",
+    "maxPrivateWsStaleSec": "",
     "maxStorageSeqLag": "",
     "minDiskFreeGb": "",
     "emergencyCancel": {

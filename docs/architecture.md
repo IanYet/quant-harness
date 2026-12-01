@@ -41,7 +41,7 @@
 
 | 模型 | 角色 (`mode` / `runKind`) | 代码与封存 | 生命周期与退场 |
 | :--- | :--- | :--- | :--- |
-| **长期策略** | `live` / `strategy` 或 `shadow` / `strategy` | 实盘使用封存的 `<family>@v<N>`。资产库保存 `0444` 源码、元数据、SDK 与产物哈希、四维标签及谱系。Shadow 也可使用草稿 | 实盘策略持久运行，换版默认接管旧运行的挂单。Shadow 策略使用空闲测试账户，按非持久运行处理 |
+| **长期策略** | `live` / `strategy` 或 `shadow` / `strategy` | 实盘使用封存的 `<family>@v<N>`。资产库保存 `0444` 源码、元数据、SDK 与产物哈希、四维标签及谱系。Shadow 也可使用草稿 | 实盘策略持久运行，换版默认接管旧运行的挂单。Shadow 策略默认选用空闲已就绪测试账户（亦可显式指定），按非持久运行处理 |
 | **战术计划** | `live` / `plan` 或 `shadow` / `plan` | 预检后生成运行快照，源码与完工摘要写入 `ledger.db` 的 `runs`，成交写入 `fills` | 默认持久运行，可设 `persistent: false`。调用 `harness.complete()` 后释放账户锁，保留全部现有挂单，默认推送完工通知 |
 | **观察者** | `watcher` / `watcher` | AST 限制交易写调用，运行时拒绝访问 `trade` 接口。通过 `accountRead` 授权读取指定实盘账户 | 无账户锁，默认持久运行。相同 `stateName` 的活跃实例互斥，`notify` 与 `agentTask` 默认开启 |
 | **本地研究** | `local` | 纯 Bun + TS 自由脚本（`scripts/research/`） | 终端直跑，可只读查 SQLite WAL。本地 SDK 提供公共行情快照、REST 和历史查询，流订阅需要托管会话 |

@@ -103,7 +103,7 @@ quant-harness/
 | `accounts`、`shadow.accounts` | 账户 ID 分别对应实盘和 Demo，两组 ID 须唯一，`global` 为保留名。每个账户必须提供 `allowedSymbols` 数组。默认 `marginType: "CROSSED"`、`positionMode: "auto"`、`initialLeverage: 1`。可选保证金模式还有 `ISOLATED`，持仓模式还有 `oneway`、`hedge` |
 | 账户的 `risk`、`shadow.risk` | 默认 `maxLeverage: 20`、`maxOrdersPerMin: 30`（开仓计数）。初始杠杆须在账户上限内。Shadow 账户未提供整个 `risk` 对象时沿用 `shadow.risk` |
 | `shadow.marketSource` | 默认 `testnet`。Shadow 策略和计划可按次指定 `testnet` 或 `mainnet` 作为实时行情源，历史行情来自主网，订单发往 Demo |
-| `im`、`t3` | 飞书、Telegram 与 T3 分别启用，默认关闭。`t3.profiles` 的每项须有 `model`，可指定 `provider`、`instanceId` 及 `options`。`t3.defaultProfile` 须引用已定义的 profile。显式模型取代 profile 的模型与选项，仅传 `--effort` 时覆盖所选 profile 的推理强度。沿用 T3 项目默认时，投递载荷中的 `modelSelection` 为 `null` |
+| `im`、`t3` | 飞书、Telegram 与 T3 分别启用，默认关闭。`t3.profiles` 的每项须有 `model`，可指定 `provider`、`instanceId` 及 `options`（模型名无法按前缀推断 provider 时须显式指定 `provider` 或 `instanceId`）。`t3.defaultProfile` 须引用已定义的 profile。显式模型取代 profile 的模型与选项，仅传 `--effort` 时覆盖所选 profile 的推理强度。沿用 T3 项目默认时，投递载荷中的 `modelSelection` 为 `null` |
 | `watchdog` | 默认每 10 秒探测，核心响应超时 2000 ms，公共流陈旧阈值 30 秒，私有流阈值 `maxPrivateWsStaleSec` 为 120 秒。应急撤单默认关闭 |
 
 凭据文件位于主配置旁，权限设为 `0600`。账户、IM 通道和 T3 均可用各自的 `credentialFile` 指定同目录下的 JSON 文件。服务间的凭据来自数据目录下单独的 `secrets/control.key`。
@@ -112,7 +112,7 @@ quant-harness/
 - Telegram 使用 `telegram.botToken` 和 `chatId`，可选 `messageThreadId`。飞书应用模式使用 `feishu.appId`、`appSecret` 以及主配置中的 `im.feishu.alertChatId`。自定义机器人使用 HTTPS `webhook` 与可选的 `signingSecret`。[IM 凭据模板](../config/secrets.im.example.json)
 - T3 使用 `webhookUrl` 与 `signingSecret`。省略 `signatureHeader`、`signaturePrefix` 时分别使用 `x-quant-signature` 与 `sha256=`。默认去重冷却 300 秒、每天最多 50 次投递、每个运行每小时最多 10 次。[T3 凭据模板](../config/secrets.t3.example.json)
 
-`quant reload` 作用于 Core，可更新观测标的、账户交易白名单与风险限制、Shadow 默认行情源、IM 和 T3 设置。数据目录、配置目录、默认标的、Binance 配置、账户增删或交易凭据变更需重启 Core。现有账户的保证金模式、持仓模式与初始杠杆也在启动时应用。[Core 重载](../src/core/kernel.ts) · [账户池重载](../src/core/binance/pool.ts)
+`quant reload` 作用于 Core，可更新观测标的、账户交易白名单与风险限制、Shadow 默认行情源、IM 和 T3 设置。数据目录、配置目录、默认标的、Binance 配置、账户增删或交易凭据变更需重启 Core。现有账户的保证金模式、持仓模式、初始杠杆及 Core 读取的 `watchdog.maxPublicWsStaleSec` 也在启动时应用。[Core 重载](../src/core/kernel.ts) · [账户池重载](../src/core/binance/pool.ts)
 
 ---
 
@@ -155,11 +155,11 @@ quant-harness/
 | :--- | :--- |
 | `state/core.db` | 保存账户租约、运行、订单意图、近期成交、最新 Checkpoint、通知队列及 T3 投递状态。订单意图主键含 `mode`、`account_id`、`symbol`、`owner_scope` 和 `client_order_id`。托管交易的 `owner_scope` 是发单运行 ID，手动订单使用 `manual`。[Core DDL](../src/core/core.sql) |
 | `db/ledger.db` | `runs` 保存运行状态、计划源码与完工摘要。`orders`、`algo_orders`、`fills` 分别保存普通单、条件单、成交，按 `run_id` 追溯。`account_income` 保存账户收支，归因缺失时可按账户、模式和运行时间窗推断。`strategy_tags` 有四个维度，`lifecycle` 单独保存在 `strategies`。[账本 DDL](../src/storage/ledger.sql) |
-| `db/timeseries.db` | 主网行情流按 `symbols` 过滤，写入已收盘 `klines`、分钟 `market_metrics` 与 `liquidations`。历史请求可按标的回补 K 线、标记价 K 线及资金费率。`market_gaps` 记录待回补缺口，`history_coverage` 记录已查询区间。[时序 DDL](../src/storage/timeseries.sql) |
+| `db/timeseries.db` | 主网行情流按 `symbols` 过滤，写入已收盘 `klines`、分钟 `market_metrics` 与 `liquidations`。历史查询可按标的回补 K 线与资金费率，回测还会按标的回补标记价 K 线。`market_gaps` 记录待回补缺口，`history_coverage` 记录已查询区间。[时序 DDL](../src/storage/timeseries.sql) |
 
-Core 从 1m K 线实时聚合 `5m`、`15m`、`1h`、`4h` 和 `1d`。Storage 查询这五个周期时优先使用已存的同周期 K 线，缺少的时间桶用现有的 1m 数据补算。一个桶即使缺少部分分钟也可能返回聚合值。REST K 线按代理维护的交易所时间判断收盘。[行情代理路由表](../src/core/binance/market-rest.ts) · [K 线聚合](../src/shared/bars.ts)
+Core 从 1m K 线实时聚合 `5m`、`15m`、`1h`、`4h` 和 `1d`。Storage 查询这五个周期时优先使用已存的同周期 K 线，缺少的时间桶用现有的 1m 数据补算。一个桶即使缺少部分分钟也可能返回聚合值。REST K 线按代理维护的时钟（本机时间配合响应头 `Date` 粗纠偏）判断收盘。[行情代理路由表](../src/core/binance/market-rest.ts) · [K 线聚合](../src/shared/bars.ts)
 
-账户私有流收到 `ACCOUNT_UPDATE` 时先重算可用余额，对缺少交易所强平价的持仓给出估算，随后通过 REST 同步交易所数值。周期对账按标的拉取订单和成交历史，`allAlgoOrders` 每页最多 100 条。[账户实现](../src/core/binance/account-client.ts)
+账户私有流收到 `ACCOUNT_UPDATE` 时先重算可用余额，对缺少交易所强平价的持仓给出估算，随后通过 REST 同步交易所数值。连接或重连对账按标的（白名单、现有挂单与未决意图）拉取订单和成交历史；120 秒周期对账仅对当前存在未决意图的标的补拉历史，其余标的只刷新账户状态与收支。`allAlgoOrders` 每页最多 100 条。[账户实现](../src/core/binance/account-client.ts)
 
 `quant ledger pnl` 默认回看 7 天，实盘和 Shadow 分开统计。`netUsdt` 为成交已实现盈亏减 USDT 手续费再加 USDT 资金费，其他资产的费用与资金费分币种列出。账户、策略、运行和标的都可以作为查询条件。[PnL 查询实现](../src/storage/queries.ts)
 

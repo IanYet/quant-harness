@@ -135,7 +135,7 @@ export const tools = [
   },
   {
     name: "strategies_tag",
-    description: "Update five-dimensional tags, lifecycle, or review notes on a sealed strategy.",
+    description: "Update four-dimensional tags, lifecycle, or review notes on a sealed strategy.",
     inputSchema: obj({
       strategyId: string,
       tags,
