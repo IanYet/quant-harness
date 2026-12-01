@@ -584,3 +584,153 @@ test("CoreNotifier compresses conditional order lifecycle + split fills into 2 n
     db.close();
   }
 });
+
+test("CoreNotifier notifies strategy/plan online, offline, replacement, recovery, and default completion", async () => {
+  const db = openDb(":memory:", schema);
+  try {
+    const delivered: Notice[] = [];
+    const notifier = new CoreNotifier(db, { telegram: undefined, feishu: undefined }, {
+      feishu: async note => { delivered.push(note); },
+    });
+
+    const t0 = Date.now();
+    // Transient starting & handover states should not emit notifications.
+    expect(buildEventNotice({
+      seq: 1, ts: t0, topic: "sys.run_lifecycle", source: "core",
+      payload: { runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "starting", target: { strategyId: "grid@v1" } },
+    })).toBeNull();
+    expect(buildEventNotice({
+      seq: 2, ts: t0, topic: "sys.run_lifecycle", source: "core",
+      payload: { runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "handover", target: { strategyId: "grid@v1" } },
+    })).toBeNull();
+
+    // 1. Fresh strategy online -> 长期策略已上线 (green)
+    notifier.observe({
+      seq: 3, ts: t0, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "active",
+        transition: "started", restartCount: 0, actor: "trader", reason: "盘前上线",
+        target: { strategyId: "grid@v1" },
+      },
+    }, t0);
+
+    // 2. Crash recovery 10s later -> 长期策略已恢复运行 (must not be suppressed by initial launch cooldown!)
+    notifier.observe({
+      seq: 4, ts: t0 + 10_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "active",
+        transition: "restarted", restartCount: 1,
+        target: { strategyId: "grid@v1" },
+      },
+    }, t0 + 10_000);
+
+    // 3. Core restart recovery 20s later -> 长期策略已恢复运行
+    notifier.observe({
+      seq: 5, ts: t0 + 20_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "active",
+        transition: "recovered", restartCount: 0,
+        target: { strategyId: "grid@v1" },
+      },
+    }, t0 + 20_000);
+
+    // 4. Replacement offline + new version online
+    notifier.observe({
+      seq: 6, ts: t0 + 95_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r1", mode: "live", runKind: "strategy", accountId: "main", status: "stopped",
+        transition: "replaced", replacedByTarget: "grid@v2", handoverOrders: "adopt",
+        startedAt: t0, endedAt: t0 + 95_000, actor: "trader", reason: "升级 v2",
+        target: { strategyId: "grid@v1" },
+      },
+    }, t0 + 95_000);
+    notifier.observe({
+      seq: 7, ts: t0 + 96_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r2", mode: "live", runKind: "strategy", accountId: "main", status: "active",
+        transition: "replaced", replacedTarget: "grid@v1", restartCount: 0,
+        actor: "trader", reason: "升级 v2",
+        target: { strategyId: "grid@v2" },
+      },
+    }, t0 + 96_000);
+
+    // 5. Normal manual stop -> 长期策略已下线 (blue)
+    notifier.observe({
+      seq: 8, ts: t0 + 186_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "r2", mode: "live", runKind: "strategy", accountId: "main", status: "stopped",
+        startedAt: t0 + 96_000, endedAt: t0 + 186_000, actor: "trader", reason: "收盘停机",
+        target: { strategyId: "grid@v2" },
+      },
+    }, t0 + 186_000);
+
+    // 6. Plan completion notifies by default unless notifyOnComplete === false
+    notifier.observe({
+      seq: 9, ts: t0 + 200_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "p1", mode: "live", runKind: "plan", accountId: "main", status: "completed",
+        startedAt: t0 + 190_000, endedAt: t0 + 200_000,
+        completionSummary: { reason: "目标达成" },
+        target: { planName: "btc-breakout.ts" },
+      },
+    }, t0 + 200_000);
+    notifier.observe({
+      seq: 10, ts: t0 + 205_000, topic: "sys.run_lifecycle", source: "core",
+      payload: {
+        runId: "p2", mode: "live", runKind: "plan", accountId: "main", status: "completed",
+        notifyOnComplete: false,
+        target: { planName: "silent-plan.ts" },
+      },
+    }, t0 + 205_000);
+
+    while (await notifier.dispatchOne("feishu", t0 + 210_000)) {}
+    expect(delivered.map(n => n.title)).toEqual([
+      "长期策略已上线",
+      "长期策略已恢复运行",
+      "长期策略已恢复运行",
+      "长期策略已下线",
+      "长期策略已上线",
+      "长期策略已下线",
+      "战术计划已完成",
+    ]);
+
+    expect(delivered[0].tone).toBe("green");
+    expect(delivered[0].summary).toContain("grid@v1 已上线");
+    expect(delivered[0].fields).toEqual(expect.arrayContaining([
+      { label: "目标", value: "grid@v1" },
+      { label: "操作人", value: "trader" },
+      { label: "备注", value: "盘前上线", inline: false },
+    ]));
+
+    expect(delivered[1].summary).toContain("第 1 次重启");
+    expect(delivered[2].summary).toContain("服务重启后");
+
+    expect(delivered[3].tone).toBe("blue");
+    expect(delivered[3].summary).toContain("grid@v2 替换下线");
+    expect(delivered[3].fields).toEqual(expect.arrayContaining([
+      { label: "替换为", value: "grid@v2" },
+      { label: "交接策略", value: "接管现有挂单" },
+      { label: "运行时长", value: "1 分 35 秒" },
+    ]));
+
+    expect(delivered[4].summary).toContain("换版上线");
+    expect(delivered[4].fields).toEqual(expect.arrayContaining([
+      { label: "替换自", value: "grid@v1" },
+    ]));
+
+    expect(delivered[5].tone).toBe("blue");
+    expect(delivered[5].summary).toContain("已停止运行并下线，账户锁已释放");
+    expect(delivered[5].fields).toEqual(expect.arrayContaining([
+      { label: "运行时长", value: "1 分 30 秒" },
+      { label: "操作人", value: "trader" },
+      { label: "备注", value: "收盘停机", inline: false },
+    ]));
+
+    expect(delivered[6].summary).toBe("目标达成");
+    expect(delivered[6].fields).toEqual(expect.arrayContaining([
+      { label: "运行时长", value: "10 秒" },
+    ]));
+  } finally {
+    db.close();
+  }
+});

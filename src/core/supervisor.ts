@@ -55,12 +55,21 @@ export interface RunRow {
   ended_at: number | null;
 }
 
+type OperationMeta = { actor?: string; reason?: string };
+type LaunchMeta = OperationMeta & { replacedRunId?: string; replacedTarget?: string };
+
+function targetName(target: Target): string | undefined {
+  return target.strategyId ?? target.planName ?? target.draftPath ?? target.entryPath ?? target.planPath;
+}
+
 type Next = {
   spec: RunSpec;
   artifact: Artifact;
   resetState: boolean;
   includeConditional: boolean;
   policy: "adopt" | "cancel_open";
+  actor?: string;
+  reason?: string;
 };
 
 type Handover = {
@@ -73,6 +82,8 @@ type Handover = {
   complete?: boolean;
   decision?: StopDecision;
   interrupted?: boolean;
+  actor?: string;
+  reason?: string;
 };
 
 type Lease = { mode: AccountMode; account_id: string; run_id: string; epoch: number; status: RunStatus; handover_json: string | null };
@@ -127,6 +138,8 @@ export class Supervisor {
   private readonly retryAt = new Map<string, number>();
   private readonly spawnedAt = new Map<string, number>();
   private readonly shutdownHandovers = new Map<string, Handover>();
+  private readonly launchMeta = new Map<string, LaunchMeta>();
+  private readonly resumedRuns = new Set<string>();
   private stopping = false;
   readonly maxRestarts: number;
   private readonly backoffMs: readonly number[];
@@ -225,11 +238,33 @@ export class Supervisor {
 
   ready(session: Session) {
     const row = this.guard(session, false);
-    if (row.status === "starting") this.lifecycle(row, "active");
+    if (row.status === "starting") {
+      const recovered = this.resumedRuns.delete(row.run_id);
+      const meta = this.launchMeta.get(row.run_id);
+      this.launchMeta.delete(row.run_id);
+      const transition = recovered
+        ? "recovered"
+        : row.restart_count > 0
+          ? "restarted"
+          : meta?.replacedRunId
+            ? "replaced"
+            : "started";
+      this.lifecycle(row, "active", {
+        transition,
+        ...(meta?.actor ? { actor: meta.actor } : {}),
+        ...(meta?.reason ? { reason: meta.reason } : {}),
+        ...(meta?.replacedRunId ? { replacedRunId: meta.replacedRunId } : {}),
+        ...(meta?.replacedTarget ? { replacedTarget: meta.replacedTarget } : {}),
+      });
+    }
     return { ready: row.status !== "handover" && !this.shutdownHandovers.has(session.runId), watermark: this.bus.watermark };
   }
 
   private lifecycle(row: RunRow, status: RunStatus, extra?: Record<string, unknown>) {
+    if (!running.includes(status)) {
+      this.launchMeta.delete(row.run_id);
+      this.resumedRuns.delete(row.run_id);
+    }
     this.bus.commit(emit => {
       const ended = running.includes(status) ? null : Date.now();
       this.bus.db.query("UPDATE active_runs SET status=?,ended_at=? WHERE run_id=?").run(status, ended, row.run_id);
@@ -250,10 +285,12 @@ export class Supervisor {
     const summaryObj = input.summary === undefined ? null : record(input.summary, "Expected completion summary object");
     const summaryJson = summaryObj ? JSON.stringify(summaryObj) : null;
     if (summaryJson && Buffer.byteLength(summaryJson) > 64 * 1024) bad("Completion summary exceeds 64 KiB");
-    const notify = flag(input.notify, "notify", false);
+    const notify = flag(input.notify, "notify", true);
     const level = input.level === undefined ? "info" : oneOf(input.level, "level", ["info", "warn", "critical"]);
     const title = input.title === undefined ? `Run completed (${row.run_kind})` : str(input.title, "title", /^[\s\S]{1,200}$/);
 
+    this.launchMeta.delete(row.run_id);
+    this.resumedRuns.delete(row.run_id);
     this.bus.commit(emit => {
       const now = Date.now();
       this.bus.db.query("UPDATE active_runs SET status='completed',completion_summary_json=?,ended_at=? WHERE run_id=?")
@@ -287,7 +324,7 @@ export class Supervisor {
   }
 
   /** Start a non-trading watcher or a shadow strategy run. */
-  async start(input: Record<string, unknown>) {
+  async start(input: Record<string, unknown>, meta?: OperationMeta) {
     const mode = oneOf(input.mode, "mode", ["watcher", "shadow"]);
     const caps = capabilities(input.capabilities);
     const marketSource: MarketSource = mode === "shadow"
@@ -329,11 +366,12 @@ export class Supervisor {
       }
     }
     const row = this.bus.commit(emit => this.insert(spec, artifact, emit, shadowAccount));
+    if (meta?.actor || meta?.reason) this.launchMeta.set(row.run_id, { actor: meta.actor, reason: meta.reason });
     return this.spawn(row);
   }
 
   /** Start or atomically replace a sealed long-term strategy on a live account. */
-  async startLiveStrategy(input: Record<string, unknown>) {
+  async startLiveStrategy(input: Record<string, unknown>, meta?: OperationMeta) {
     const accountId = str(input.accountId, "accountId", ID);
     const spec: RunSpec = {
       mode: "live",
@@ -350,12 +388,14 @@ export class Supervisor {
       resetState: flag(input.resetState, "resetState"),
       policy: oneOf(input.handoverOrders ?? "adopt", "handoverOrders", ["adopt", "cancel_open"]),
       includeConditional: flag(input.includeConditional, "includeConditional"),
+      actor: meta?.actor,
+      reason: meta?.reason,
     };
     return this.launchTrading("live", accountId, plan);
   }
 
   /** Start or atomically replace a tactical one-shot/resident plan on a live or shadow account. */
-  async startPlan(input: Record<string, unknown>) {
+  async startPlan(input: Record<string, unknown>, meta?: OperationMeta) {
     const mode = oneOf(input.mode ?? "live", "mode", ["live", "shadow"]);
     const accountId = str(input.accountId, "accountId", ID);
     const planPath = str(input.planPath ?? input.entryPath, "planPath");
@@ -378,6 +418,8 @@ export class Supervisor {
       resetState: flag(input.resetState, "resetState", true),
       policy: oneOf(input.handoverOrders ?? "cancel_open", "handoverOrders", ["adopt", "cancel_open"]),
       includeConditional: flag(input.includeConditional, "includeConditional"),
+      actor: meta?.actor,
+      reason: meta?.reason,
     };
     return this.launchTrading(mode, accountId, plan);
   }
@@ -387,7 +429,7 @@ export class Supervisor {
     const old = this.lease(mode, accountId);
     if (old?.status === "handover") throw new Fault(409, "ACCOUNT_LOCKED", "Account handover is already in progress");
     await this.verifyArtifact(plan.artifact.artifactPath, plan.artifact.codeHash);
-    if (old) return this.stop(old.run_id, plan);
+    if (old) return this.stop(old.run_id, plan, false, { actor: plan.actor, reason: plan.reason });
     if (!account.healthy().ready) throw new Fault(503, "RECONCILING", "Account is not ready");
     let checkpoint: CheckpointEnvelope<unknown> | undefined;
     const row = this.bus.commit(emit => {
@@ -395,6 +437,7 @@ export class Supervisor {
       if (plan.resetState) checkpoint = this.checkpoints.stage(emit, run.namespace, run.epoch, accountId, {}, 1);
       return run;
     }, plan.resetState ? 2 : 1);
+    if (plan.actor || plan.reason) this.launchMeta.set(row.run_id, { actor: plan.actor, reason: plan.reason });
     if (checkpoint) this.checkpoints.remember(checkpoint);
     return this.spawn(row);
   }
@@ -691,7 +734,7 @@ export class Supervisor {
     return { completed: true };
   }
 
-  async stop(id: string, next?: Next, interrupted = false) {
+  async stop(id: string, next?: Next, interrupted = false, meta?: OperationMeta) {
     const row = this.get(id);
     if (row.status === "handover") {
       if (next) throw new Fault(409, "ACCOUNT_LOCKED", "Handover is already in progress");
@@ -707,6 +750,8 @@ export class Supervisor {
       deadline: Date.now() + 3000,
       next,
       interrupted,
+      actor: meta?.actor ?? next?.actor,
+      reason: meta?.reason ?? next?.reason,
     };
     this.bus.commit(emit => {
       this.bus.db.query("UPDATE active_runs SET status='handover' WHERE run_id=?").run(id);
@@ -732,7 +777,10 @@ export class Supervisor {
       }
       const handover = this.handover(row) ?? initial;
       if (!handover.next && row.mode === "watcher") {
-        this.lifecycle(row, handover.interrupted ? "interrupted" : "stopped");
+        this.lifecycle(row, handover.interrupted ? "interrupted" : "stopped", {
+          ...(handover.actor ? { actor: handover.actor } : {}),
+          ...(handover.reason ? { reason: handover.reason } : {}),
+        });
         this.bus.db.query("DELETE FROM watcher_handovers WHERE run_id=?").run(id);
         return this.summary(this.get(id));
       }
@@ -753,20 +801,41 @@ export class Supervisor {
         const next = handover.next;
         if (next) {
           await this.verifyArtifact(next.artifact.artifactPath, next.artifact.codeHash);
+          const oldTargetLabel = targetName(JSON.parse(row.target_json) as Target);
+          const newTargetLabel = targetName(next.spec);
+          const opActor = next.actor ?? handover.actor;
+          const opReason = next.reason ?? handover.reason;
           let checkpoint: CheckpointEnvelope<unknown> | undefined;
           const replacement = this.bus.commit(emit => {
             this.bus.db.query("UPDATE active_runs SET status='stopped',ended_at=? WHERE run_id=?").run(Date.now(), id);
-            emit("sys.run_lifecycle", "core", this.summary(this.get(id)));
+            emit("sys.run_lifecycle", "core", this.summary(this.get(id), {
+              transition: "replaced",
+              ...(opActor ? { actor: opActor } : {}),
+              ...(opReason ? { reason: opReason } : {}),
+              ...(newTargetLabel ? { replacedByTarget: newTargetLabel } : {}),
+              handoverOrders: next.policy,
+            }));
             const newRun = this.insert(next.spec, next.artifact, emit, account, id);
             this.orders.reassign(account, id, newRun.run_id);
             if (next.resetState) checkpoint = this.checkpoints.stage(emit, newRun.namespace, newRun.epoch, account.id, {}, 1);
             return newRun;
           }, next.resetState ? 3 : 2);
+          this.launchMeta.delete(id);
+          this.resumedRuns.delete(id);
+          this.launchMeta.set(replacement.run_id, {
+            ...(opActor ? { actor: opActor } : {}),
+            ...(opReason ? { reason: opReason } : {}),
+            replacedRunId: id,
+            ...(oldTargetLabel ? { replacedTarget: oldTargetLabel } : {}),
+          });
           if (checkpoint) this.checkpoints.remember(checkpoint);
           return this.spawn(replacement);
         }
         const status = handover.interrupted ? "interrupted" : "stopped";
-        this.lifecycle(row, status);
+        this.lifecycle(row, status, {
+          ...(handover.actor ? { actor: handover.actor } : {}),
+          ...(handover.reason ? { reason: handover.reason } : {}),
+        });
         const view = account.view();
         if (view.openOrders.length || Object.values(view.positions).some(position => position.long.qty > 0 || position.short.qty > 0)) {
           this.bus.publish("sys.alert", "core", {
@@ -831,6 +900,7 @@ export class Supervisor {
       if (row.mode === "shadow" && !row.persistent) {
         void this.stop(row.run_id, undefined, true).catch(error => this.report(row.run_id, error));
       } else {
+        if (row.persistent) this.resumedRuns.add(row.run_id);
         this.lifecycle(row, row.persistent ? "starting" : "interrupted");
       }
     }

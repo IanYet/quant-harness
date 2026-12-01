@@ -100,7 +100,23 @@ function sourceLabel(source: unknown, strategyId?: string, runId?: string): stri
 function targetLabel(target: unknown): string | undefined {
   const t = rec(target);
   if (!t) return undefined;
-  return strVal(t.strategyId) ?? strVal(t.planName) ?? strVal(t.draftPath) ?? strVal(t.entryPath);
+  return strVal(t.strategyId) ?? strVal(t.planName) ?? strVal(t.draftPath) ?? strVal(t.entryPath) ?? strVal(t.planPath);
+}
+
+function formatDuration(startedAt?: number, endedAt?: number): string | undefined {
+  if (startedAt === undefined || endedAt === undefined || endedAt < startedAt) return undefined;
+  const totalSec = Math.max(0, Math.round((endedAt - startedAt) / 1000));
+  if (totalSec < 60) return `${totalSec} 秒`;
+  const days = Math.floor(totalSec / 86_400);
+  const hours = Math.floor((totalSec % 86_400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days} 天`);
+  if (hours > 0) parts.push(`${hours} 小时`);
+  if (mins > 0) parts.push(`${mins} 分`);
+  if (days === 0 && hours === 0 && secs > 0) parts.push(`${secs} 秒`);
+  return parts.join(" ");
 }
 
 function manualActionLabel(action: unknown): string {
@@ -463,8 +479,8 @@ export function buildEventNotice(event: BusEvent, now = Date.now()): Notice | nu
   if (p.historical === true) return null;
   if ((event.topic.endsWith(".fill") || event.topic.endsWith(".algo_order")) && now - event.ts > 5 * 60_000) return null;
   if (event.topic.endsWith(".algo_order") && !["TRIGGERING", "FINISHED", "REJECTED"].includes(String(p.status))) return null;
-  if (event.topic === "sys.run_lifecycle" && !["completed", "failed", "interrupted"].includes(String(p.status))) return null;
-  if (event.topic === "sys.run_lifecycle" && p.status === "completed" && !p.notifyOnComplete) return null;
+  if (event.topic === "sys.run_lifecycle" && !["active", "stopped", "completed", "failed", "interrupted"].includes(String(p.status))) return null;
+  if (event.topic === "sys.run_lifecycle" && p.status === "completed" && p.notifyOnComplete === false) return null;
 
   const dedupKey = event.topic + ":" + [
     p.accountId, p.runId, p.symbol, p.code, p.tradeId, p.algoId, p.status, p.enabled, p.scope, p.title,
@@ -562,24 +578,106 @@ export function buildEventNotice(event: BusEvent, now = Date.now()): Notice | nu
     });
   }
 
-  // 5. 托管脚本生命周期
+  // 5. 托管脚本生命周期（上线 / 下线 / 完工 / 异常终止 / 中断）
   if (event.topic === "sys.run_lifecycle") {
     const status = String(p.status ?? "");
     const kindCn = runKindLabel(p.runKind);
     const target = targetLabel(p.target);
     const runId = strVal(p.runId);
+    const transition = strVal(p.transition);
+    const restartCount = numVal(p.restartCount);
+    const actor = strVal(p.actor);
+    const reason = strVal(p.reason);
+    const duration = formatDuration(numVal(p.startedAt), numVal(p.endedAt));
+    const lifecycleDedupKey = [
+      event.topic,
+      accountId ?? "",
+      runId ?? "",
+      status,
+      transition ?? "",
+      status === "active" && restartCount ? String(restartCount) : "",
+      status === "completed" ? (strVal(p.title) ?? "") : "",
+    ].join(":");
+
     const fields: NoticeField[] = [
       { label: "类型", value: kindCn },
     ];
     if (target) fields.push({ label: "目标", value: target });
     if (runId) fields.push({ label: "运行 ID", value: runId });
 
+    if (status === "active") {
+      const isRecovered = transition === "recovered";
+      const isRestarted = transition === "restarted" || (!isRecovered && (restartCount ?? 0) > 0);
+      const replacedTarget = strVal(p.replacedTarget);
+      const isReplaced = transition === "replaced" || Boolean(replacedTarget);
+      if (replacedTarget) fields.push({ label: "替换自", value: replacedTarget });
+      if (mode === "shadow" && strVal(p.marketSource)) {
+        fields.push({ label: "行情源", value: p.marketSource === "testnet" ? "测试网 (Demo)" : "主网" });
+      }
+      if (restartCount !== undefined && restartCount > 0) {
+        fields.push({ label: "重启次数", value: `${restartCount} 次` });
+      }
+      if (actor) fields.push({ label: "操作人", value: actor });
+      if (reason) fields.push({ label: "备注", value: reason, inline: false });
+
+      const name = target ?? runId ?? kindCn;
+      const title = isRecovered || isRestarted ? `${kindCn}已恢复运行` : `${kindCn}已上线`;
+      const summary = isRecovered
+        ? `${name} 在服务重启后已恢复运行`
+        : isRestarted
+          ? `${name} 崩溃后已重启并恢复运行（第 ${restartCount ?? 1} 次重启）`
+          : isReplaced
+            ? `${name} 已换版上线（替换 ${replacedTarget ?? "旧运行"}）`
+            : `${name} 已上线并开始运行`;
+
+      return makeNotice({
+        level: "info",
+        tone: "green",
+        title,
+        subtitle: buildSubtitle(mode, accountId),
+        summary,
+        fields,
+        ts: event.ts,
+        dedupKey: lifecycleDedupKey,
+      });
+    }
+
+    if (status === "stopped") {
+      const replacedByTarget = strVal(p.replacedByTarget);
+      const isReplaced = transition === "replaced" || Boolean(replacedByTarget);
+      const handoverOrders = strVal(p.handoverOrders);
+      if (replacedByTarget) fields.push({ label: "替换为", value: replacedByTarget });
+      if (isReplaced && handoverOrders) {
+        fields.push({ label: "交接策略", value: handoverOrders === "adopt" ? "接管现有挂单" : "撤销旧挂单" });
+      }
+      if (duration) fields.push({ label: "运行时长", value: duration });
+      if (actor) fields.push({ label: "操作人", value: actor });
+      if (reason) fields.push({ label: "备注", value: reason, inline: false });
+
+      const name = target ?? runId ?? kindCn;
+      const summary = isReplaced
+        ? `${name} 已被 ${replacedByTarget ?? "新运行"} 替换下线`
+        : `${name} 已停止运行并下线${accountId ? "，账户锁已释放" : ""}`;
+
+      return makeNotice({
+        level: "info",
+        tone: "blue",
+        title: `${kindCn}已下线`,
+        subtitle: buildSubtitle(mode, accountId),
+        summary,
+        fields,
+        ts: event.ts,
+        dedupKey: lifecycleDedupKey,
+      });
+    }
+
     if (status === "completed") {
       const level = (p.level as Notice["level"]) ?? "info";
       const rawTitle = strVal(p.title);
       const title = !rawTitle || /^Run completed \(/.test(rawTitle) ? `${kindCn}已完成` : rawTitle;
       const comp = rec(p.completionSummary);
-      const summary = strVal(comp?.reason) ?? strVal(comp?.note) ?? `${kindCn}已按预期完工退场，账户锁已释放`;
+      const summary = strVal(comp?.reason) ?? strVal(comp?.note) ?? `${kindCn}已按预期完工退场${accountId ? "，账户锁已释放" : ""}`;
+      if (duration) fields.push({ label: "运行时长", value: duration });
       if (comp) {
         let added = 0;
         for (const [k, v] of Object.entries(comp)) {
@@ -597,14 +695,17 @@ export function buildEventNotice(event: BusEvent, now = Date.now()): Notice | nu
         summary,
         fields,
         ts: event.ts,
-        dedupKey,
+        dedupKey: lifecycleDedupKey,
       });
     }
 
     const isFailed = status === "failed";
-    if (numVal(p.restartCount) !== undefined && numVal(p.restartCount)! > 0) {
-      fields.push({ label: "重启次数", value: `${p.restartCount} 次` });
+    if (duration) fields.push({ label: "运行时长", value: duration });
+    if (restartCount !== undefined && restartCount > 0) {
+      fields.push({ label: "重启次数", value: `${restartCount} 次` });
     }
+    if (actor) fields.push({ label: "操作人", value: actor });
+    if (reason) fields.push({ label: "备注", value: reason, inline: false });
     return makeNotice({
       level: isFailed ? "critical" : "info",
       tone: isFailed ? "red" : "orange",
@@ -613,7 +714,7 @@ export function buildEventNotice(event: BusEvent, now = Date.now()): Notice | nu
       summary: isFailed ? `${target ?? runId ?? kindCn} 运行失败，请检查日志` : `${target ?? runId ?? kindCn} 已被中断停止`,
       fields,
       ts: event.ts,
-      dedupKey,
+      dedupKey: lifecycleDedupKey,
     });
   }
 

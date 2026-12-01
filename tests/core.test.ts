@@ -861,3 +861,93 @@ test("PublicMarket.configure observes only configured primary symbols on mainnet
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("Supervisor lifecycle transitions emit online, replacement, stop, and default completion notices via CoreNotifier", async () => {
+  const dir = await workspace();
+  const db = openDb(join(dir, "state/core.db"), schema);
+  const bus = new EventBus(db);
+  const acct = mockAccount("live", "main");
+  const orders = new Orders(bus, new Map([[accountKey("live", "main"), acct]]), 30_000);
+  const checkpoints = new Checkpoints(dir, bus);
+  const cfg = {
+    dataDir: dir, secretsDir: dir, defaultSymbol: "BTCUSDT", symbols: ["BTCUSDT"],
+    liveAccounts: { main: acct.config }, shadowAccounts: {}, shadowMarketSource: "testnet",
+    binance: { mainnetRest: "https://fapi.binance.com", mainnetWs: "wss://fstream.binance.com", testnetRest: "https://demo-fapi.binance.com", testnetWs: "wss://demo-fstream.binance.com", ipWeightLimitPerMin: 1000, publicRestCacheTtlMs: {} },
+    im: {}, t3: { enabled: false, dedupCooldownSec: 60, dailyMaxTasks: 10, maxPerRunPerHour: 5 }, watchdog: {},
+  } as HarnessConfig;
+  const delivered: Array<{ title: string; summary?: string; fields?: Array<{ label: string; value: string }> }> = [];
+  const notifier = new CoreNotifier(db, { telegram: undefined, feishu: undefined }, {
+    feishu: async note => { delivered.push({ title: note.title, summary: note.summary, fields: note.fields }); },
+  });
+  const unsub = bus.subscribe(ev => notifier.observe(ev));
+  const supervisor = new Supervisor(cfg, bus, orders, checkpoints);
+  const t3 = new T3WebhookDispatcher(db, cfg);
+  const markets: Markets = { snapshot: () => ({ symbol: "BTCUSDT" }), rest: async () => [], health: () => ({ freshness: {} }) };
+  const runtime = await startRuntime(supervisor, markets, t3);
+
+  const waitStatus = async (runId: string, status: ReturnType<Supervisor["get"]>["status"]) => {
+    for (let i = 0; i < 80 && supervisor.get(runId).status !== status; i++) await Bun.sleep(50);
+    expect(supervisor.get(runId).status).toBe(status);
+  };
+  const drainNotices = async () => {
+    while (await notifier.dispatchOne("feishu", Date.now() + 1000)) {}
+  };
+
+  try {
+    const resident = `import { harness } from "@quant/tools";\nharness.onHandover(() => {});\nawait new Promise(() => {});\n`;
+    await writeFile(join(dir, "plans/plan-a.ts"), resident);
+    await writeFile(join(dir, "plans/plan-b.ts"), resident);
+    await writeFile(join(dir, "plans/plan-done.ts"), [
+      `import { harness } from "@quant/tools";`,
+      `await harness.complete({ note: "auto notify complete" });`,
+    ].join("\n"));
+
+    // 1. Start plan-a -> active -> 战术计划已上线
+    const runA = await supervisor.startPlan({ accountId: "main", mode: "live", planPath: "plan-a.ts" }, { actor: "trader", reason: "首次上线" });
+    await waitStatus(runA.runId, "active");
+    await drainNotices();
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].title).toBe("战术计划已上线");
+    expect(delivered[0].summary).toContain("plan-a.ts");
+    expect(delivered[0].fields).toEqual(expect.arrayContaining([
+      { label: "操作人", value: "trader" },
+      { label: "备注", value: "首次上线", inline: false },
+    ]));
+
+    // 2. Replace plan-a with plan-b -> 战术计划已下线 + 战术计划已上线
+    delivered.length = 0;
+    const runB = await supervisor.startPlan({ accountId: "main", mode: "live", planPath: "plan-b.ts" }, { actor: "trader", reason: "换版" });
+    await waitStatus(runB.runId, "active");
+    await drainNotices();
+    expect(delivered.map(n => n.title)).toEqual(["战术计划已下线", "战术计划已上线"]);
+    expect(delivered[0].summary).toContain("plan-b.ts 替换下线");
+    expect(delivered[1].summary).toContain("替换 plan-a.ts");
+
+    // 3. Stop plan-b -> 战术计划已下线
+    delivered.length = 0;
+    await supervisor.stop(runB.runId, undefined, false, { actor: "trader", reason: "手动下线" });
+    await waitStatus(runB.runId, "stopped");
+    await drainNotices();
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].title).toBe("战术计划已下线");
+    expect(delivered[0].fields).toEqual(expect.arrayContaining([
+      { label: "操作人", value: "trader" },
+      { label: "备注", value: "手动下线", inline: false },
+    ]));
+
+    // 4. One-shot plan calling harness.complete() without explicit { notify: true } -> online + completed
+    delivered.length = 0;
+    const runDone = await supervisor.startPlan({ accountId: "main", mode: "live", planPath: "plan-done.ts" });
+    await waitStatus(runDone.runId, "completed");
+    await drainNotices();
+    expect(delivered.map(n => n.title)).toEqual(["战术计划已上线", "战术计划已完成"]);
+    expect(delivered[1].summary).toBe("auto notify complete");
+  } finally {
+    unsub();
+    await supervisor.shutdown();
+    await runtime.stop(true);
+    await checkpoints.drain();
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);

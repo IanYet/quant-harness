@@ -160,22 +160,23 @@ export async function startAdmin(
     }
 
     // All trading / lifecycle / risk / reload mutations are strictly blocked for actor === "auto" or QUANT_READONLY=1!
+    const opMeta = { actor: actor.actor, reason };
     if (method === "POST" && path === "/v1/live/start") {
       const op = operation("live_start", { accountId: input.accountId, strategyId: input.strategyId });
       control.assertWritable(op, actor);
-      return control.recorded(op, actor, () => supervisor.startLiveStrategy(input));
+      return control.recorded(op, actor, () => supervisor.startLiveStrategy(input, opMeta));
     }
 
     if (method === "POST" && path === "/v1/plans/start") {
       const op = operation("plan_start", { accountId: input.accountId, mode: input.mode ?? "live", planPath: input.planPath ?? input.entryPath });
       control.assertWritable(op, actor);
-      return control.recorded(op, actor, () => supervisor.startPlan(input));
+      return control.recorded(op, actor, () => supervisor.startPlan(input, opMeta));
     }
 
     if (method === "POST" && path === "/v1/runs/start") {
       const op = operation("run_start", { mode: input.mode, entryPath: input.entryPath, strategyId: input.strategyId, draftPath: input.draftPath });
       control.assertWritable(op, actor);
-      return control.recorded(op, actor, () => supervisor.start(input));
+      return control.recorded(op, actor, () => supervisor.start(input, opMeta));
     }
 
     const stop = /^\/v1\/runs\/([A-Za-z0-9_-]+)\/stop$/.exec(path);
@@ -183,7 +184,7 @@ export async function startAdmin(
       const row = supervisor.get(stop[1]);
       const op = operation(row.mode === "live" ? "live_stop" : "run_stop", { runId: row.run_id, mode: row.mode, accountId: row.account_id ?? undefined });
       control.assertWritable(op, actor);
-      return control.recorded(op, actor, () => supervisor.stop(row.run_id));
+      return control.recorded(op, actor, () => supervisor.stop(row.run_id, undefined, false, opMeta));
     }
 
     const manual = /^\/v1\/accounts\/([A-Za-z0-9_-]+)\/manual-(order|orders|leverage)$/.exec(path);
